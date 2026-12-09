@@ -1,49 +1,126 @@
 import asyncio
+import io
+import json
+import logging
 import os
 import random
+import re
 import sqlite3
+from datetime import datetime
+
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.types import (
-    InlineKeyboardMarkup,
+    BotCommand,
+    BufferedInputFile,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
     LabeledPrice,
     PreCheckoutQuery,
 )
+from docx import Document
 from openai import AsyncOpenAI
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 
-# Токены берутся из настроек Bothost (в код их вставлять не нужно)
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-AI_API_KEY = os.getenv("AI_API_KEY")
-AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1")
-AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+# --- НАСТРОЙКИ И ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ ---
+logging.basicConfig(level=logging.INFO)
+
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+AI_API_KEY = (os.getenv("AI_API_KEY") or "").strip()
+AI_BASE_URL = (os.getenv("AI_BASE_URL") or "https://openrouter.ai/api/v1").strip()
+AI_MODEL = (os.getenv("AI_MODEL") or "openrouter/free").strip()
+DATA_DIR = (os.getenv("DATA_DIR") or ".").strip()
+
+if DATA_DIR and DATA_DIR != ".":
+    os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "bot.db")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 ai_client = AsyncOpenAI(api_key=AI_API_KEY, base_url=AI_BASE_URL) if AI_API_KEY else None
 
+# Состояния пользователей в памяти
 ai_mode_users = set()
-user_bets = {}  # user_id: bet (25, 50, 100)
+user_bets = {}        # user_id: текущая ставка (по умолчанию 10)
+chat_histories = {}   # user_id: история последних сообщений с ИИ
 
-# --- БАЗА ДАННЫХ ---
-conn = sqlite3.connect("bot.db")
+START_BONUS = 25
+BET_OPTIONS = [10, 15, 20, 25, 36, 50, 100, 200]
+TOPUP_OPTIONS = [15, 25, 36, 50, 100, 150, 200]
+
+AI_SYSTEM_PROMPT = """Ты — полезный ИИ-ассистент «НейроКент». Отвечай на бытовые, рабочие и учебные вопросы чётко, грамотно и по делу.
+
+Если пользователь просит создать файл Word (.docx, доклад, реферат, заявление, конспект, документ), верни ТОЛЬКО валидный JSON внутри блока ```json ... ``` без лишнего текста до или после:
+{
+  "type": "docx",
+  "filename": "document.docx",
+  "title": "Главный заголовок документа",
+  "subtitle": "Краткий подзаголовок или дата (необязательно)",
+  "sections": [
+    {
+      "heading": "Название раздела",
+      "text": "Подробный связный текст раздела...",
+      "bullets": ["Пункт списка 1", "Пункт списка 2"]
+    }
+  ]
+}
+
+Если пользователь просит создать файл Excel (.xlsx, таблицу, смету, расписание, расчёт, график), верни ТОЛЬКО валидный JSON внутри блока ```json ... ``` без лишнего текста до или после:
+{
+  "type": "xlsx",
+  "filename": "table.xlsx",
+  "sheet": "Данные",
+  "headers": ["Колонка 1", "Колонка 2", "Колонка 3"],
+  "rows": [
+    ["Значение 1", "Значение 2", "Значение 3"]
+  ]
+}
+
+Во всех остальных случаях отвечай обычным понятным текстом без JSON."""
+
+
+# --- БАЗА ДАННЫХ SQLITE ---
+conn = sqlite3.connect(DB_PATH)
 cur = conn.cursor()
 cur.execute("""
 CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY,
-    stars INTEGER DEFAULT 25
+    username TEXT DEFAULT '',
+    first_name TEXT DEFAULT '',
+    stars INTEGER DEFAULT 25,
+    games_played INTEGER DEFAULT 0,
+    total_won INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT ''
 )
 """)
 conn.commit()
+
+
+def ensure_user(user: types.User) -> None:
+    cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,))
+    if cur.fetchone() is None:
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute(
+            """
+            INSERT INTO users (user_id, username, first_name, stars, games_played, total_won, created_at)
+            VALUES (?, ?, ?, ?, 0, 0, ?)
+            """,
+            (user.id, user.username or "", user.first_name or "", START_BONUS, now_str),
+        )
+        conn.commit()
 
 
 def get_stars(user_id: int) -> int:
     cur.execute("SELECT stars FROM users WHERE user_id = ?", (user_id,))
     row = cur.fetchone()
     if row is None:
-        cur.execute("INSERT INTO users (user_id, stars) VALUES (?, 25)", (user_id,))
+        cur.execute(
+            "INSERT INTO users (user_id, stars) VALUES (?, ?)",
+            (user_id, START_BONUS),
+        )
         conn.commit()
-        return 25
+        return START_BONUS
     return row[0]
 
 
@@ -55,68 +132,320 @@ def update_stars(user_id: int, delta: int) -> int:
     return new_balance
 
 
-# --- КЛАВИАТУРЫ ---
-def main_menu(user_id: int):
+def record_game_stats(user_id: int, won_amount: int) -> None:
+    cur.execute(
+        """
+        UPDATE users
+        SET games_played = games_played + 1,
+            total_won = total_won + ?
+        WHERE user_id = ?
+        """,
+        (max(0, won_amount), user_id),
+    )
+    conn.commit()
+
+
+def get_user_stats(user_id: int) -> tuple:
     stars = get_stars(user_id)
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🤖 Чат с ИИ", callback_data="ai_start")],
-        [InlineKeyboardButton(text="🎮 Игры на звёзды", callback_data="games_menu")],
-        [InlineKeyboardButton(text=f"⭐ Пополнить баланс ({stars} ⭐)", callback_data="buy_stars")],
-    ])
+    cur.execute(
+        "SELECT games_played, total_won FROM users WHERE user_id = ?",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return stars, 0, 0
+    return stars, row[0], row[1]
 
 
-def games_menu(user_id: int):
-    bet = user_bets.get(user_id, 25)
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=f"{'✅ ' if bet == 25 else ''}Ставка 25", callback_data="bet_25"),
-            InlineKeyboardButton(text=f"{'✅ ' if bet == 50 else ''}Ставка 50", callback_data="bet_50"),
-            InlineKeyboardButton(text=f"{'✅ ' if bet == 100 else ''}Ставка 100", callback_data="bet_100"),
-        ],
-        [
-            InlineKeyboardButton(text="🪙 Монетка (x1.85)", callback_data="play_coin"),
-            InlineKeyboardButton(text="🎲 Кубик 4-6 (x1.85)", callback_data="play_dice"),
-        ],
-        [
-            InlineKeyboardButton(text="💣 Мины 3/5 (x1.50)", callback_data="play_mines"),
-            InlineKeyboardButton(text="🎰 Слоты (до x5)", callback_data="play_slots"),
-        ],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")],
-    ])
+# --- ГЕНЕРАЦИЯ WORD (.DOCX) И EXCEL (.XLSX) ---
+def build_docx(data: dict) -> io.BytesIO:
+    doc = Document()
+
+    title = str(data.get("title") or "").strip()
+    if title:
+        doc.add_heading(title, level=0)
+
+    subtitle = str(data.get("subtitle") or "").strip()
+    if subtitle:
+        sub_p = doc.add_paragraph(subtitle)
+        sub_p.italic = True
+
+    sections = data.get("sections") or []
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        heading = str(sec.get("heading") or "").strip()
+        if heading:
+            doc.add_heading(heading, level=1)
+
+        text = str(sec.get("text") or "").strip()
+        if text:
+            for paragraph in text.split("\n"):
+                if paragraph.strip():
+                    doc.add_paragraph(paragraph.strip())
+
+        bullets = sec.get("bullets") or []
+        for item in bullets:
+            if str(item).strip():
+                doc.add_paragraph(str(item).strip(), style="List Bullet")
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
 
 
-# --- КОМАНДЫ ---
+def build_xlsx(data: dict) -> io.BytesIO:
+    wb = Workbook()
+    ws = wb.active
+    sheet_name = str(data.get("sheet") or "Лист 1").strip()[:31]
+    ws.title = sheet_name or "Лист 1"
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="2B547E", end_color="2B547E", fill_type="solid")
+
+    headers = data.get("headers") or []
+    if headers:
+        clean_headers = [str(h) for h in headers]
+        ws.append(clean_headers)
+        for col_idx in range(1, len(clean_headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    rows = data.get("rows") or []
+    for row in rows:
+        if isinstance(row, list):
+            ws.append([val if isinstance(val, (int, float)) else str(val) for val in row])
+
+    # Автоподбор ширины колонок по содержимому
+    for column_cells in ws.columns:
+        max_len = 0
+        col_letter = column_cells[0].column_letter
+        for cell in column_cells:
+            val_len = len(str(cell.value or ""))
+            if val_len > max_len:
+                max_len = val_len
+        ws.column_dimensions[col_letter].width = min(max_len + 4, 45)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+# --- КЛАВИАТУРЫ И ИНТЕРФЕЙС ---
+def main_menu(user_id: int) -> InlineKeyboardMarkup:
+    stars = get_stars(user_id)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🤖 Нейросеть", callback_data="ai_start"),
+                InlineKeyboardButton(text="🎮 Мини-игры", callback_data="games_menu"),
+            ],
+            [
+                InlineKeyboardButton(text=f"👤 Профиль ({stars} ⭐)", callback_data="profile"),
+                InlineKeyboardButton(text="⭐ Пополнить", callback_data="buy_stars"),
+            ],
+            [
+                InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="help_menu"),
+            ],
+        ]
+    )
+
+
+def games_menu(user_id: int) -> InlineKeyboardMarkup:
+    bet = user_bets.get(user_id, 10)
+    row1 = BET_OPTIONS[:4]  # 10, 15, 20, 25
+    row2 = BET_OPTIONS[4:]  # 36, 50, 100, 200
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"{'✅' if bet == b else ''}{b}⭐",
+                    callback_data=f"bet_{b}",
+                )
+                for b in row1
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{'✅' if bet == b else ''}{b}⭐",
+                    callback_data=f"bet_{b}",
+                )
+                for b in row2
+            ],
+            [
+                InlineKeyboardButton(text="🪙 Монетка (x1.85)", callback_data="play_coin"),
+                InlineKeyboardButton(text="🎲 Кубик 4-6 (x1.85)", callback_data="play_dice"),
+            ],
+            [
+                InlineKeyboardButton(text="💣 Мины 3/5 (x1.50)", callback_data="play_mines"),
+                InlineKeyboardButton(text="🎰 Слоты (до x5)", callback_data="play_slots"),
+            ],
+            [
+                InlineKeyboardButton(text="⭐ Пополнить звёзды", callback_data="buy_stars"),
+                InlineKeyboardButton(text="⬅️ В меню", callback_data="back_main"),
+            ],
+        ]
+    )
+
+
+def ai_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🧹 Очистить диалог", callback_data="ai_clear"),
+                InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main"),
+            ]
+        ]
+    )
+
+
+def back_to_main_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")]
+        ]
+    )
+
+
+# --- КОМАНДЫ НИЖНЕГО МЕНЮ ---
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
+    ensure_user(message.from_user)
     ai_mode_users.discard(message.from_user.id)
     stars = get_stars(message.from_user.id)
     await message.answer(
-        f"Привет, {message.from_user.first_name}! 👋\n\n"
-        f"Твой баланс: **{stars} ⭐** (новичкам дарим 25 ⭐ на старт).\n"
-        f"Выбирай, чем займёмся:",
+        f"👋 Привет, {message.from_user.first_name}!\n\n"
+        f"Добро пожаловать в **НейроКент** — здесь можно общаться с нейросетью, создавать готовые файлы Word и Excel и играть на звёзды.\n\n"
+        f"💰 Твой баланс: **{stars} ⭐**\n"
+        f"Выбирай нужный раздел ниже:",
         reply_markup=main_menu(message.from_user.id),
         parse_mode="Markdown",
     )
 
 
+@dp.message(Command("ai"))
+async def cmd_ai(message: types.Message):
+    ensure_user(message.from_user)
+    ai_mode_users.add(message.from_user.id)
+    await message.answer(
+        "🤖 **Режим нейросети включён.**\n\n"
+        "Задай любой вопрос текстом или попроси сделать файл:\n"
+        "• *«Сделай доклад про историю права в Ворде»*\n"
+        "• *«Сделай таблицу расходов на месяц в Экселе»*",
+        reply_markup=ai_menu_kb(),
+        parse_mode="Markdown",
+    )
+
+
+@dp.message(Command("games"))
+async def cmd_games(message: types.Message):
+    ensure_user(message.from_user)
+    ai_mode_users.discard(message.from_user.id)
+    stars = get_stars(message.from_user.id)
+    bet = user_bets.get(message.from_user.id, 10)
+    await message.answer(
+        f"🎮 **Мини-игры на звёзды**\n"
+        f"Баланс: **{stars} ⭐** | Текущая ставка: **{bet} ⭐**\n\n"
+        f"Выбери размер ставки и запускай игру:",
+        reply_markup=games_menu(message.from_user.id),
+        parse_mode="Markdown",
+    )
+
+
+@dp.message(Command("balance"))
+async def cmd_balance(message: types.Message):
+    ensure_user(message.from_user)
+    ai_mode_users.discard(message.from_user.id)
+    stars, played, total_won = get_user_stats(message.from_user.id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Пополнить баланс", callback_data="buy_stars")],
+            [InlineKeyboardButton(text="🎮 Перейти к играм", callback_data="games_menu")],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")],
+        ]
+    )
+    await message.answer(
+        f"👤 **Твой профиль**\n\n"
+        f"🆔 ID: `{message.from_user.id}`\n"
+        f"💰 Баланс: **{stars} ⭐**\n"
+        f"🎲 Сыграно игр: **{played}**\n"
+        f"🏆 Всего выиграно: **{total_won} ⭐**",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    ensure_user(message.from_user)
+    ai_mode_users.discard(message.from_user.id)
+    await message.answer(
+        "ℹ️ **Как пользоваться ботом НейроКент:**\n\n"
+        "• **🤖 Нейросеть (`/ai`)** — отвечает на любые вопросы, помнит контекст диалога и сама собирает файлы Word (`.docx`) и Excel (`.xlsx`).\n"
+        "• **🎮 Мини-игры (`/games`)** — 4 игры со ставками от `10` до `200 ⭐`. Каждому новому игроку дарим `25 ⭐` на старт.\n"
+        "• **⭐ Пополнение (`/balance`)** — мгновенная покупка звёзд от `15` до `200 ⭐` через Telegram Stars.",
+        reply_markup=back_to_main_kb(),
+        parse_mode="Markdown",
+    )
+
+
+# --- НАВИГАЦИЯ ПО ИНЛАЙН-КНОПКАМ ---
 @dp.callback_query(F.data == "back_main")
 async def cb_back(call: types.CallbackQuery):
     ai_mode_users.discard(call.from_user.id)
     stars = get_stars(call.from_user.id)
     await call.message.edit_text(
-        f"Главное меню | Баланс: **{stars} ⭐**",
+        f"🏠 **Главное меню**\n💰 Баланс: **{stars} ⭐**\n\nВыбирай раздел:",
         reply_markup=main_menu(call.from_user.id),
         parse_mode="Markdown",
     )
 
 
-# --- МЕНЮ ИГР И СТАВКИ ---
+@dp.callback_query(F.data == "profile")
+async def cb_profile(call: types.CallbackQuery):
+    stars, played, total_won = get_user_stats(call.from_user.id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Пополнить баланс", callback_data="buy_stars")],
+            [InlineKeyboardButton(text="🎮 Перейти к играм", callback_data="games_menu")],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")],
+        ]
+    )
+    await call.message.edit_text(
+        f"👤 **Твой профиль**\n\n"
+        f"🆔 ID: `{call.from_user.id}`\n"
+        f"💰 Баланс: **{stars} ⭐**\n"
+        f"🎲 Сыграно игр: **{played}**\n"
+        f"🏆 Всего выиграно: **{total_won} ⭐**",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data == "help_menu")
+async def cb_help(call: types.CallbackQuery):
+    await call.message.edit_text(
+        "ℹ️ **Как пользоваться ботом НейроКент:**\n\n"
+        "• **🤖 Нейросеть** — отвечает на вопросы и создаёт файлы Word/Excel.\n"
+        "• **🎮 Мини-игры** — Монетка (`x1.85`), Кубик (`x1.85`), Мины (`x1.50`), Слоты (до `x5`). Ставки от `10` до `200 ⭐`.\n"
+        "• **🎁 Бонус** — каждый новый игрок получает `25 ⭐` на старт.",
+        reply_markup=back_to_main_kb(),
+        parse_mode="Markdown",
+    )
+
+
+# --- МЕНЮ ИГР И ВЫБОР СТАВКИ ---
 @dp.callback_query(F.data == "games_menu")
 async def cb_games(call: types.CallbackQuery):
     stars = get_stars(call.from_user.id)
-    bet = user_bets.get(call.from_user.id, 25)
+    bet = user_bets.get(call.from_user.id, 10)
     await call.message.edit_text(
-        f"🎮 **Игры на звёзды**\nБаланс: **{stars} ⭐** | Текущая ставка: **{bet} ⭐**\nВыбери игру:",
+        f"🎮 **Мини-игры на звёзды**\n"
+        f"Баланс: **{stars} ⭐** | Ставка: **{bet} ⭐**\n\n"
+        f"Выбери ставку и игру:",
         reply_markup=games_menu(call.from_user.id),
         parse_mode="Markdown",
     )
@@ -125,17 +454,18 @@ async def cb_games(call: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("bet_"))
 async def cb_set_bet(call: types.CallbackQuery):
     bet = int(call.data.split("_")[1])
-    user_bets[call.from_user.id] = bet
+    if bet in BET_OPTIONS:
+        user_bets[call.from_user.id] = bet
     await cb_games(call)
 
 
-def check_balance(user_id: int):
-    bet = user_bets.get(user_id, 25)
+def check_balance(user_id: int) -> tuple:
+    bet = user_bets.get(user_id, 10)
     stars = get_stars(user_id)
     return (stars >= bet), bet, stars
 
 
-# --- 1. МОНЕТКА (шанс 50%, кэф x1.85 -> плюс владельца 7.5%) ---
+# --- 4 МИНИ-ИГРЫ ---
 @dp.callback_query(F.data == "play_coin")
 async def play_coin(call: types.CallbackQuery):
     ok, bet, _ = check_balance(call.from_user.id)
@@ -146,20 +476,25 @@ async def play_coin(call: types.CallbackQuery):
     if random.random() < 0.5:
         win = int(bet * 1.85)
         bal = update_stars(call.from_user.id, win)
-        text = f"🪙 Выпал **Орёл**! Ты выиграл **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        record_game_stats(call.from_user.id, win)
+        text = f"🪙 Выпал **Орёл**! Выигрыш **+{win} ⭐**\nБаланс: **{bal} ⭐**"
     else:
         bal = get_stars(call.from_user.id)
+        record_game_stats(call.from_user.id, 0)
         text = f"🪙 Выпала **Решка**. Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
 
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+    await call.message.edit_text(
+        text,
+        reply_markup=games_menu(call.from_user.id),
+        parse_mode="Markdown",
+    )
 
 
-# --- 2. КУБИК (выпало 4-6 -> x1.85 -> плюс владельца 7.5%) ---
 @dp.callback_query(F.data == "play_dice")
 async def play_dice(call: types.CallbackQuery):
     ok, bet, _ = check_balance(call.from_user.id)
     if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
 
     update_stars(call.from_user.id, -bet)
     dice_msg = await call.message.answer_dice(emoji="🎲")
@@ -169,39 +504,49 @@ async def play_dice(call: types.CallbackQuery):
     if val >= 4:
         win = int(bet * 1.85)
         bal = update_stars(call.from_user.id, win)
+        record_game_stats(call.from_user.id, win)
         text = f"🎲 Выпало **{val}**! Победа **+{win} ⭐**\nБаланс: **{bal} ⭐**"
     else:
         bal = get_stars(call.from_user.id)
-        text = f"🎲 Выпало **{val}** (нужно 4-6). Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
+        record_game_stats(call.from_user.id, 0)
+        text = f"🎲 Выпало **{val}** (нужно 4–6). Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
 
-    await call.message.answer(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+    await call.message.answer(
+        text,
+        reply_markup=games_menu(call.from_user.id),
+        parse_mode="Markdown",
+    )
 
 
-# --- 3. МИНЫ (3 из 5 целые -> x1.50 -> плюс владельца 10%) ---
 @dp.callback_query(F.data == "play_mines")
 async def play_mines(call: types.CallbackQuery):
     ok, bet, _ = check_balance(call.from_user.id)
     if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
 
     update_stars(call.from_user.id, -bet)
     if random.randint(1, 5) <= 3:
         win = int(bet * 1.5)
         bal = update_stars(call.from_user.id, win)
-        text = f"💎 Чистая клетка! Ты забрал **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        record_game_stats(call.from_user.id, win)
+        text = f"💎 Чистая клетка! Забрал **+{win} ⭐**\nБаланс: **{bal} ⭐**"
     else:
         bal = get_stars(call.from_user.id)
+        record_game_stats(call.from_user.id, 0)
         text = f"💣 Бум! Попал на мину. Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
 
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+    await call.message.edit_text(
+        text,
+        reply_markup=games_menu(call.from_user.id),
+        parse_mode="Markdown",
+    )
 
 
-# --- 4. СЛОТЫ (30% -> x1.5, 8.8% -> x5 -> плюс владельца ~11%) ---
 @dp.callback_query(F.data == "play_slots")
 async def play_slots(call: types.CallbackQuery):
     ok, bet, _ = check_balance(call.from_user.id)
     if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
 
     update_stars(call.from_user.id, -bet)
     roll = random.random()
@@ -209,30 +554,47 @@ async def play_slots(call: types.CallbackQuery):
     if roll < 0.088:
         win = bet * 5
         bal = update_stars(call.from_user.id, win)
+        record_game_stats(call.from_user.id, win)
         text = f"🎰 **7️⃣ 7️⃣ 7️⃣ ДЖЕКПОТ!** Выигрыш **+{win} ⭐**\nБаланс: **{bal} ⭐**"
     elif roll < 0.388:
         win = int(bet * 1.5)
         bal = update_stars(call.from_user.id, win)
+        record_game_stats(call.from_user.id, win)
         text = f"🎰 **🍒 🍒 🍋** Два совпадения! Выигрыш **+{win} ⭐**\nБаланс: **{bal} ⭐**"
     else:
         bal = get_stars(call.from_user.id)
+        record_game_stats(call.from_user.id, 0)
         text = f"🎰 **🍋 🍇 🔔** Мимо. Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
 
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+    await call.message.edit_text(
+        text,
+        reply_markup=games_menu(call.from_user.id),
+        parse_mode="Markdown",
+    )
 
 
 # --- ПОПОЛНЕНИЕ ЧЕРЕЗ TELEGRAM STARS ---
 @dp.callback_query(F.data == "buy_stars")
 async def cb_buy_stars(call: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="25 ⭐", callback_data="direct_25"),
-            InlineKeyboardButton(text="50 ⭐", callback_data="direct_50"),
-            InlineKeyboardButton(text="100 ⭐", callback_data="direct_100"),
-        ],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")],
-    ])
-    await call.message.edit_text("Выбери сумму для мгновенного пополнения:", reply_markup=kb)
+    row1 = TOPUP_OPTIONS[:4]  # 15, 25, 36, 50
+    row2 = TOPUP_OPTIONS[4:]  # 100, 150, 200
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}")
+                for amt in row1
+            ],
+            [
+                InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}")
+                for amt in row2
+            ],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")],
+        ]
+    )
+    await call.message.edit_text(
+        "⭐ Выбери пакет звёзд для мгновенного пополнения:",
+        reply_markup=kb,
+    )
 
 
 @dp.callback_query(F.data.startswith("direct_"))
@@ -240,7 +602,7 @@ async def cb_send_invoice(call: types.CallbackQuery):
     amount = int(call.data.split("_")[1])
     await call.message.answer_invoice(
         title=f"Пополнение на {amount} ⭐",
-        description=f"Покупка {amount} звёзд для игр и ИИ",
+        description=f"Покупка {amount} звёзд в боте НейроКент",
         payload=f"topup_{amount}",
         currency="XTR",
         prices=[LabeledPrice(label=f"{amount} звёзд", amount=amount)],
@@ -258,44 +620,126 @@ async def on_payment(message: types.Message):
     amount = message.successful_payment.total_amount
     bal = update_stars(message.from_user.id, amount)
     await message.answer(
-        f"✅ Оплата прошла! Начислено **+{amount} ⭐**.\nТвой баланс: **{bal} ⭐**",
+        f"✅ Оплата прошла успешно! Начислено **+{amount} ⭐**.\n"
+        f"Твой текущий баланс: **{bal} ⭐**",
+        reply_markup=main_menu(message.from_user.id),
         parse_mode="Markdown",
     )
 
 
-# --- РЕЖИМ ИИ ---
+# --- РЕЖИМ НЕЙРОСЕТИ И ГЕНЕРАЦИЯ ДОКУМЕНТОВ ---
 @dp.callback_query(F.data == "ai_start")
 async def cb_ai_start(call: types.CallbackQuery):
     ai_mode_users.add(call.from_user.id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬅️ Выйти из ИИ", callback_data="back_main")]
-    ])
     await call.message.edit_text(
-        "🤖 **Режим ИИ включён.**\nПросто напиши мне любой вопрос текстом!",
-        reply_markup=kb,
+        "🤖 **Режим нейросети включён.**\n\n"
+        "Напиши любой вопрос текстом или попроси сделать файл:\n"
+        "• *«Сделай доклад про Пушкина в Ворде»*\n"
+        "• *«Сделай таблицу расходов в Экселе»*",
+        reply_markup=ai_menu_kb(),
         parse_mode="Markdown",
     )
+
+
+@dp.callback_query(F.data == "ai_clear")
+async def cb_ai_clear(call: types.CallbackQuery):
+    chat_histories.pop(call.from_user.id, None)
+    await call.answer("История диалога очищена!", show_alert=False)
+
+
+def extract_json_payload(text: str):
+    match = re.search(r"```json\s*(\{.*?\})\s*```", text, re.S)
+    raw = match.group(1) if match else text.strip()
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 @dp.message(F.text)
 async def handle_ai_chat(message: types.Message):
-    if message.from_user.id not in ai_mode_users:
+    ensure_user(message.from_user)
+    user_id = message.from_user.id
+
+    if user_id not in ai_mode_users:
         return
+
     if not ai_client:
-        return await message.answer("⚠️ ИИ пока не настроен (нужен ключ AI_API_KEY в настройках хостинга).")
+        return await message.answer(
+            "⚠️ ИИ пока не подключён (добавь переменную `AI_API_KEY` в настройках Bothost).",
+            parse_mode="Markdown",
+        )
 
     wait_msg = await message.answer("💭 Думаю...")
+    history = chat_histories.setdefault(user_id, [])
+    history.append({"role": "user", "content": message.text})
+    if len(history) > 8:
+        history = history[-8:]
+        chat_histories[user_id] = history
+
     try:
         resp = await ai_client.chat.completions.create(
             model=AI_MODEL,
-            messages=[{"role": "user", "content": message.text}],
+            messages=[{"role": "system", "content": AI_SYSTEM_PROMPT}] + history,
         )
-        await wait_msg.edit_text(resp.choices[0].message.content)
+        reply = resp.choices[0].message.content or ""
+        data = extract_json_payload(reply)
+
+        if isinstance(data, dict):
+            file_type = data.get("type")
+
+            if file_type == "docx":
+                buf = build_docx(data)
+                fname = str(data.get("filename") or "document.docx").strip()
+                if not fname.endswith(".docx"):
+                    fname += ".docx"
+                await wait_msg.delete()
+                history.append({"role": "assistant", "content": f"Создан файл {fname}"})
+                return await message.answer_document(
+                    BufferedInputFile(buf.getvalue(), filename=fname),
+                    caption=f"📄 Готово! Твой Word-файл: `{fname}`",
+                    reply_markup=ai_menu_kb(),
+                    parse_mode="Markdown",
+                )
+
+            if file_type == "xlsx":
+                buf = build_xlsx(data)
+                fname = str(data.get("filename") or "table.xlsx").strip()
+                if not fname.endswith(".xlsx"):
+                    fname += ".xlsx"
+                await wait_msg.delete()
+                history.append({"role": "assistant", "content": f"Создан файл {fname}"})
+                return await message.answer_document(
+                    BufferedInputFile(buf.getvalue(), filename=fname),
+                    caption=f"📊 Готово! Твой Excel-файл: `{fname}`",
+                    reply_markup=ai_menu_kb(),
+                    parse_mode="Markdown",
+                )
+
+        history.append({"role": "assistant", "content": reply})
+        if len(reply) <= 4000:
+            await wait_msg.edit_text(reply, reply_markup=ai_menu_kb())
+        else:
+            await wait_msg.edit_text(reply[:4000])
+            await message.answer(reply[4000:8000], reply_markup=ai_menu_kb())
+
     except Exception as e:
-        await wait_msg.edit_text(f"Ошибка ИИ: {e}")
+        await wait_msg.edit_text(f"Ошибка ИИ: {e}", reply_markup=ai_menu_kb())
 
 
+# --- ТОЧКА ВХОДА ---
 async def main():
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="🏠 Главное меню"),
+            BotCommand(command="ai", description="🤖 Нейросеть и создание файлов"),
+            BotCommand(command="games", description="🎮 Мини-игры на звёзды"),
+            BotCommand(command="balance", description="👤 Профиль и пополнение"),
+            BotCommand(command="help", description="ℹ️ Как пользоваться ботом"),
+        ]
+    )
     await dp.start_polling(bot)
 
 
