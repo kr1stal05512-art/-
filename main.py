@@ -56,6 +56,7 @@ ai_mode_users = set()
 img_mode_users = set()
 voice_mode_users = set()
 withdraw_input_users = set()
+custom_bet_input_users = set()    # Пользователь вводит свою ставку в мини-играх
 dev_give_input_users = set()      # Админ вводит @username сумма
 dev_withdraw_input_users = set()  # Админ вводит сумму списания из кассы бота
 pending_voice_tasks = {}          # user_id: {"type": "audio"|"text", "file_id": ..., "text": ...}
@@ -72,12 +73,13 @@ IMG_PRICE_STARS = 10
 FREE_VOICE_PER_DAY = 2
 VOICE_PRICE_STARS = 5
 MIN_WITHDRAW_STARS = 200
+MIN_BET_STARS = 3
 REF_REWARD_STARS = 10
 REF_REWARD_IMG = 2
 REF_REWARD_VOICE = 1
 
 BET_OPTIONS = [10, 15, 20, 25, 36, 50, 100, 200]
-TOPUP_OPTIONS = [15, 25, 36, 50, 100, 150, 200]
+TOPUP_OPTIONS = [10, 15, 20, 25, 36, 50, 100, 150, 200]
 AUDIO_EXTS = (".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".flac")
 MINES_MULTS = [1.20, 1.45, 1.75, 2.15, 2.65, 3.30, 4.10, 5.15, 6.50, 8.30, 10.70, 14.00, 19.00]
 SLOT_SYMBOLS = ["🍫", "🍇", "🍋", "7️⃣"]
@@ -96,7 +98,7 @@ LANG_AI_INSTRUCTIONS = {
     "zh": "请始终使用自然流畅的简体中文回答。",
 }
 
-# Нейросетевые голоса Microsoft Edge TTS (без роботского звучания Google)
+# Нейросетевые голоса Microsoft Edge TTS
 EDGE_VOICES = {
     "ru": {"female": "ru-RU-SvetlanaNeural", "male": "ru-RU-DmitryNeural"},
     "en_us": {"female": "en-US-JennyNeural", "male": "en-US-GuyNeural"},
@@ -593,6 +595,7 @@ def clear_user_modes(user_id: int) -> None:
     img_mode_users.discard(user_id)
     voice_mode_users.discard(user_id)
     withdraw_input_users.discard(user_id)
+    custom_bet_input_users.discard(user_id)
     dev_give_input_users.discard(user_id)
     dev_withdraw_input_users.discard(user_id)
 
@@ -740,7 +743,6 @@ async def build_edited_image_prompt(b64_img: str, edit_request: str) -> str:
 
 async def fetch_generated_image(prompt: str) -> bytes:
     seed = random.randint(1, 9999999)
-    # model=flux + nologo=true + enhance=true -> чистая генерация без водяных знаков
     url = (
         f"https://image.pollinations.ai/prompt/{quote(prompt)}"
         f"?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
@@ -757,7 +759,6 @@ async def fetch_generated_image(prompt: str) -> bytes:
 
 
 # --- ОЗВУЧКА EDGE-TTS И СМЕНА ГОЛОСА (8 ЭФФЕКТОВ) ---
-# Формат: key: (Название, фильтр для аудио, базовый пол для TTS, фильтр для TTS или None)
 VOICE_EFFECTS = {
     "singer": (
         "🎤 Певец (сцена)",
@@ -769,13 +770,13 @@ VOICE_EFFECTS = {
         "👩 Женский голос",
         "aresample=48000,asetrate=48000*1.22,aresample=48000,atempo=0.82",
         "female",
-        None,  # Для текста сразу чистый женский нейросетевой голос!
+        None,
     ),
     "announcer": (
         "🎙 Мужской диктор",
         "aresample=48000,asetrate=48000*0.88,aresample=48000,atempo=1.12,equalizer=f=120:width_type=h:width=100:g=5",
         "male",
-        None,  # Для текста сразу чистый мужской нейросетевой голос!
+        None,
     ),
     "demon": (
         "😈 Демон (эхо)",
@@ -962,6 +963,7 @@ def games_menu(user_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text=f"{'✅' if bet == b else ''}{b}⭐", callback_data=f"bet_{b}") for b in BET_OPTIONS[:4]],
             [InlineKeyboardButton(text=f"{'✅' if bet == b else ''}{b}⭐", callback_data=f"bet_{b}") for b in BET_OPTIONS[4:]],
+            [InlineKeyboardButton(text=f"✏️ Своя ставка (от {MIN_BET_STARS} ⭐)", callback_data="bet_custom")],
             [
                 InlineKeyboardButton(text="💣 Мины (поле 4×4)", callback_data="play_mines"),
                 InlineKeyboardButton(text="🪙 Монетка (выбор)", callback_data="play_coin"),
@@ -1085,7 +1087,6 @@ async def cmd_start(message: types.Message):
     ref_status, is_new = ensure_user(message.from_user, referred_by=referred_by)
     clear_user_modes(message.from_user.id)
 
-    # Мониторинг входов: уведомляем @Paul_Russia07, если зашёл не сам разработчик
     if not is_developer(message.from_user):
         cur.execute("SELECT COUNT(*) FROM users")
         total_users = cur.fetchone()[0]
@@ -1302,7 +1303,7 @@ async def cmd_games(message: types.Message):
     bet = user_bets.get(message.from_user.id, 10)
     await message.answer(
         f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>\n\n"
-        f"Выбери ставку и запускай игру:",
+        f"Выбери ставку (или задай свою от {MIN_BET_STARS} ⭐) и запускай игру:",
         reply_markup=games_menu(message.from_user.id),
         parse_mode="HTML",
     )
@@ -1347,7 +1348,7 @@ async def cmd_help(message: types.Message):
         f"• <b>🎙 Смена голоса</b> — 8 голосов (Певец, Женский, Диктор, Демон и др.), {FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b>.\n"
         f"• <b>👥 Пригласить</b> — за 1 друга на выбор +{REF_REWARD_STARS} ⭐, +{REF_REWARD_IMG} фото или +{REF_REWARD_VOICE} смена голоса.\n"
         f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).\n"
-        "• <b>🎮 Мини-игры</b> — интерактивные Мины 4×4, Монетка, Кубик и Слоты.",
+        f"• <b>🎮 Мини-игры</b> — интерактивные Мины 4×4, Монетка, Кубик и Слоты (ставка от <b>{MIN_BET_STARS} ⭐</b>).",
         reply_markup=back_to_main_kb(message.from_user.id),
         parse_mode="HTML",
     )
@@ -1446,7 +1447,7 @@ async def cb_help(call: types.CallbackQuery):
         f"• <b>🎙 Смена голоса</b> — 8 голосов (Певец, Женский, Диктор, Демон и др.), {FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b>.\n"
         f"• <b>👥 Пригласить</b> — за 1 друга на выбор +{REF_REWARD_STARS} ⭐, +{REF_REWARD_IMG} фото или +{REF_REWARD_VOICE} смена голоса.\n"
         f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).\n"
-        "• <b>🎮 Мини-игры</b> — интерактивные Мины 4×4, Монетка, Кубик и Слоты.",
+        f"• <b>🎮 Мини-игры</b> — интерактивные Мины 4×4, Монетка, Кубик и Слоты (ставка от <b>{MIN_BET_STARS} ⭐</b>).",
         reply_markup=back_to_main_kb(call.from_user.id),
         parse_mode="HTML",
     )
@@ -1531,7 +1532,7 @@ async def cb_admin_withdraw_action(call: types.CallbackQuery):
             pass
 
 
-# --- ИНТЕРАКТИВНЫЕ МИНИ-ИГРЫ (С УЧЁТОМ В КАССЕ БОТА) ---
+# --- ИНТЕРАКТИВНЫЕ МИНИ-ИГРЫ (СВОЯ СТАВКА ОТ 3 ⭐ + УЧЁТ В КАССЕ БОТА) ---
 @dp.callback_query(F.data == "games_menu")
 async def cb_games(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
@@ -1539,15 +1540,37 @@ async def cb_games(call: types.CallbackQuery):
     bet = user_bets.get(call.from_user.id, 10)
     await call.message.edit_text(
         f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>\n\n"
-        f"Выбери ставку и запускай игру:",
+        f"Выбери ставку (или задай свою от {MIN_BET_STARS} ⭐) и запускай игру:",
         reply_markup=games_menu(call.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "bet_custom")
+async def cb_bet_custom(call: types.CallbackQuery):
+    clear_user_modes(call.from_user.id)
+    stars = get_stars(call.from_user.id)
+    if stars < MIN_BET_STARS:
+        return await call.answer(f"Минимальная ставка — {MIN_BET_STARS} ⭐ (у тебя {stars} ⭐).", show_alert=True)
+    custom_bet_input_users.add(call.from_user.id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад к играм", callback_data="games_menu")]]
+    )
+    await call.message.edit_text(
+        f"✏️ <b>Своя ставка</b>\n\n"
+        f"Твой баланс: <b>{stars} ⭐</b>\n"
+        f"Напиши числом, сколько звёзд хочешь ставить (от <b>{MIN_BET_STARS}</b> до <b>{stars}</b>):",
+        reply_markup=kb,
         parse_mode="HTML",
     )
 
 
 @dp.callback_query(F.data.startswith("bet_"))
 async def cb_set_bet(call: types.CallbackQuery):
-    bet = int(call.data.split("_")[1])
+    raw_val = call.data.split("_")[1]
+    if not raw_val.isdigit():
+        return await call.answer()
+    bet = int(raw_val)
     if user_bets.get(call.from_user.id, 10) == bet:
         return await call.answer()
     if bet in BET_OPTIONS:
@@ -1556,7 +1579,7 @@ async def cb_set_bet(call: types.CallbackQuery):
 
 
 def check_balance(user_id: int) -> tuple:
-    bet = user_bets.get(user_id, 10)
+    bet = max(MIN_BET_STARS, user_bets.get(user_id, 10))
     stars = get_stars(user_id)
     return (stars >= bet), bet, stars
 
@@ -1930,13 +1953,14 @@ async def cb_slots_spin(call: types.CallbackQuery):
     await call.message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
-# --- ПОПОЛНЕНИЕ TELEGRAM STARS ---
+# --- ПОПОЛНЕНИЕ TELEGRAM STARS (ДОБАВЛЕНЫ 10 И 20 ⭐) ---
 @dp.callback_query(F.data == "buy_stars")
 async def cb_buy_stars(call: types.CallbackQuery):
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}") for amt in TOPUP_OPTIONS[:4]],
-            [InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}") for amt in TOPUP_OPTIONS[4:]],
+            [InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}") for amt in TOPUP_OPTIONS[:3]],
+            [InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}") for amt in TOPUP_OPTIONS[3:6]],
+            [InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"direct_{amt}") for amt in TOPUP_OPTIONS[6:]],
             [InlineKeyboardButton(text=t(call.from_user.id, "btn_back"), callback_data="back_main")],
         ]
     )
@@ -2133,7 +2157,6 @@ async def handle_photo_task(message: types.Message):
     ensure_user(message.from_user)
     user_id = message.from_user.id
 
-    # 1. Если пользователь в режиме «Создать / Изменить фото» — редактируем фото по подписи
     if user_id in img_mode_users:
         caption = (message.caption or "").strip()
         if not caption:
@@ -2188,7 +2211,6 @@ async def handle_photo_task(message: types.Message):
         except Exception as e:
             return await wait_msg.edit_text(f"Ошибка при изменении фото (звёзды не списаны): {e}", reply_markup=img_menu_kb(user_id))
 
-    # 2. Иначе — решение задания по фото в режиме ИИ
     clear_user_modes(user_id)
     ai_mode_users.add(user_id)
 
@@ -2329,7 +2351,7 @@ def extract_json_payload(text: str):
     return None
 
 
-# --- ТЕКСТОВЫЕ СООБЩЕНИЯ (АДМИНКА, ВЫВОД, ГОЛОС ИЗ ТЕКСТА, КАРТИНКИ, ИИ) ---
+# --- ТЕКСТОВЫЕ СООБЩЕНИЯ (АДМИНКА, СВОЯ СТАВКА, ВЫВОД, ГОЛОС, КАРТИНКИ, ИИ) ---
 @dp.message(F.text)
 async def handle_text_modes(message: types.Message):
     ensure_user(message.from_user)
@@ -2385,6 +2407,27 @@ async def handle_text_modes(message: types.Message):
             f"💰 Зачислено на твой баланс в боте: <b>{new_dev_bal} ⭐</b>\n"
             f"🏦 Остаток в кассе бота: <b>{get_bot_finance()['bot_balance']} ⭐</b>",
             reply_markup=dev_menu_kb(),
+            parse_mode="HTML",
+        )
+
+    # 0C. Пользователь вводит свою ставку для мини-игр (от 3 ⭐ до своего баланса)
+    if user_id in custom_bet_input_users:
+        raw_bet = message.text.strip()
+        if not raw_bet.isdigit():
+            return await message.answer(f"Введи ставку целым числом (минимум <b>{MIN_BET_STARS} ⭐</b>).", parse_mode="HTML")
+        bet = int(raw_bet)
+        stars = get_stars(user_id)
+        if bet < MIN_BET_STARS:
+            return await message.answer(f"Минимальная ставка — <b>{MIN_BET_STARS} ⭐</b>.", parse_mode="HTML")
+        if bet > stars:
+            return await message.answer(f"Недостаточно звёзд. Твой баланс: <b>{stars} ⭐</b>.", parse_mode="HTML")
+
+        user_bets[user_id] = bet
+        custom_bet_input_users.discard(user_id)
+        return await message.answer(
+            f"✅ Ставка установлена: <b>{bet} ⭐</b>\n"
+            f"💰 Баланс: <b>{stars} ⭐</b>\n\nВыбирай игру:",
+            reply_markup=games_menu(user_id),
             parse_mode="HTML",
         )
 
