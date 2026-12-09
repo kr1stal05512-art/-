@@ -3,3 +3,4 @@ openai>=1.30.0
 python-docx>=1.1.0
 openpyxl>=3.1.0
 imageio-ffmpeg
+edge-tts>=6.1.12
