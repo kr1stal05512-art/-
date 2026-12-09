@@ -128,6 +128,13 @@ EDGE_VOICES = {
     "zh": {"female": "zh-CN-XiaoxiaoNeural", "male": "zh-CN-YunxiNeural"},
 }
 
+GTTS_LANGS = {
+    "ru": "ru",
+    "en_us": "en",
+    "en_uk": "en",
+    "zh": "zh-CN",
+}
+
 TEXTS = {
     "ru": {
         "welcome": "👋 Привет, {name}!\n\nДобро пожаловать в <b>НейроКент</b> — безлимитная нейросеть, решение задач по фото, файлы Word/Excel, генерация и редактирование фото, смена голоса и мини-игры на звёзды.\n\n💰 Баланс: <b>{stars} ⭐</b>\nВыбирай раздел:",
@@ -225,6 +232,49 @@ def t(user_id: int, key: str, **kwargs) -> str:
     pack = TEXTS.get(lang, TEXTS["ru"])
     template = pack.get(key, TEXTS["ru"].get(key, ""))
     return template.format(**kwargs)
+
+
+# --- БЕЗОПАСНОЕ РЕДАКТИРОВАНИЕ И ЖИВАЯ АНИМАЦИЯ ЗАГРУЗКИ ---
+async def safe_edit_or_send(call: types.CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup = None, parse_mode: str = "HTML"):
+    try:
+        await call.answer()
+    except Exception:
+        pass
+    try:
+        if call.message and call.message.text is not None:
+            await call.message.edit_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            return
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            return
+    await call.message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+
+async def run_loading_animation(wait_msg: types.Message, base_text: str, chat_action: str = "typing"):
+    frames = [
+        "⏳ ▰▱▱▱▱",
+        "⏳ ▰▰▱▱▱",
+        "⏳ ▰▰▰▱▱",
+        "⏳ ▰▰▰▰▱",
+        "⏳ ▰▰▰▰▰",
+    ]
+    step = 0
+    try:
+        while True:
+            await asyncio.sleep(1.8)
+            step += 1
+            try:
+                await bot.send_chat_action(wait_msg.chat.id, chat_action)
+            except Exception:
+                pass
+            bar = frames[step % len(frames)]
+            dots = "." * ((step % 3) + 1)
+            try:
+                await wait_msg.edit_text(f"{base_text}{dots}\n{bar}")
+            except Exception:
+                pass
+    except asyncio.CancelledError:
+        pass
 
 
 def build_ai_system_prompt(user_id: int) -> str:
@@ -772,11 +822,16 @@ def extract_text_from_file(filename: str, raw_bytes: bytes) -> str:
     return ""
 
 
-# --- ГЕНЕРАЦИЯ И РЕДАКТИРОВАНИЕ ФОТО (GEMINI HD + РЕЗЕРВНЫЙ СТАНДАРТ) ---
+# --- ГЕНЕРАЦИЯ И РЕДАКТИРОВАНИЕ ФОТО (GEMINI HD + УЛУЧШЕННЫЙ РЕЗЕРВ) ---
 async def generate_with_gemini(prompt: str, b64_img: str | None = None) -> bytes | None:
     if not GEMINI_API_KEY:
         return None
-    parts = [{"text": prompt}]
+    text_instruction = (
+        f"Edit the provided image strictly according to this instruction while keeping the original subject, pose, and style intact: {prompt}"
+        if b64_img
+        else prompt
+    )
+    parts = [{"text": text_instruction}]
     if b64_img:
         parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64_img}})
 
@@ -784,21 +839,28 @@ async def generate_with_gemini(prompt: str, b64_img: str | None = None) -> bytes
         "contents": [{"parts": parts}],
         "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key={GEMINI_API_KEY}"
+    models = [
+        "gemini-2.5-flash-image-preview",
+        "gemini-2.0-flash-exp-image-generation",
+    ]
     timeout = aiohttp.ClientTimeout(total=60)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                for cand in data.get("candidates", []):
-                    for part in cand.get("content", {}).get("parts", []):
-                        inline = part.get("inlineData") or part.get("inline_data")
-                        if inline and inline.get("data"):
-                            return base64.b64decode(inline["data"])
-    except Exception as e:
-        logging.warning(f"Gemini image fallback: {e}")
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model_name in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                async with session.post(url, json=payload) as resp:
+                    if resp.status != 200:
+                        err_txt = await resp.text()
+                        logging.warning(f"Gemini {model_name} HTTP {resp.status}: {err_txt[:200]}")
+                        continue
+                    data = await resp.json()
+                    for cand in data.get("candidates", []):
+                        for part in cand.get("content", {}).get("parts", []):
+                            inline = part.get("inlineData") or part.get("inline_data")
+                            if inline and inline.get("data"):
+                                return base64.b64decode(inline["data"])
+            except Exception as e:
+                logging.warning(f"Gemini {model_name} error: {e}")
     return None
 
 
@@ -811,7 +873,7 @@ async def translate_to_image_prompt(user_text: str) -> str:
             messages=[
                 {
                     "role": "system",
-                    "content": "Translate the user's image description into a concise, vivid English prompt for an AI image generator. Return ONLY the English prompt.",
+                    "content": "Translate the user's image description into a concise, detailed English prompt for Flux image generation. Return ONLY the English prompt, no explanations.",
                 },
                 {"role": "user", "content": user_text},
             ],
@@ -825,32 +887,40 @@ async def translate_to_image_prompt(user_text: str) -> str:
 async def build_edited_image_prompt(b64_img: str, edit_request: str) -> str:
     if not ai_client:
         return edit_request
-    resp = await ai_client.chat.completions.create(
-        model=AI_VISION_MODEL,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "Describe this photo in rich visual detail and seamlessly apply the user's edit: "
-                            f"'{edit_request}'. Return ONLY a single English prompt for an AI image generator, photorealistic, no watermark."
-                        ),
-                    },
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                ],
-            }
-        ],
-    )
-    return (resp.choices[0].message.content or "").strip() or edit_request
+    try:
+        resp = await ai_client.chat.completions.create(
+            model=AI_VISION_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "You are creating an English prompt for an image generator to recreate the uploaded image WITH a specific edit applied.\n"
+                                f"USER EDIT (MUST BE PROMINENTLY APPLIED): '{edit_request}'\n"
+                                "Rules:\n"
+                                "1. Preserve the EXACT medium/style of the original image (e.g., if it is a black-and-white pencil sketch, keep it a black-and-white pencil sketch; if it is a photo, keep it a photo).\n"
+                                "2. Preserve the person's exact facial features, hair, angle, and background.\n"
+                                "3. Clearly and prominently include the requested edit in the description.\n"
+                                "Return ONLY the single English prompt, no extra text."
+                            ),
+                        },
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    ],
+                }
+            ],
+        )
+        return (resp.choices[0].message.content or "").strip() or edit_request
+    except Exception:
+        return await translate_to_image_prompt(edit_request)
 
 
 async def fetch_pollinations_image(prompt: str) -> bytes:
     seed = random.randint(1, 9999999)
     url = (
         f"https://image.pollinations.ai/prompt/{quote(prompt)}"
-        f"?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
+        f"?width=1024&height=1024&model=flux&nologo=true&enhance=false&seed={seed}"
     )
     timeout = aiohttp.ClientTimeout(total=90)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -870,13 +940,16 @@ async def generate_image_smart(prompt: str, b64_img: str | None = None) -> tuple
 
     fallback_prompt = await build_edited_image_prompt(b64_img, prompt) if b64_img else await translate_to_image_prompt(prompt)
     poll_bytes = await fetch_pollinations_image(fallback_prompt)
-    return poll_bytes, "🎨 Базовый генератор (Стандарт — упрощённая модель)"
+    return poll_bytes, "🎨 Базовый генератор (Flux)"
 
 
 async def execute_image_generation(message: types.Message, user_id: int, prompt: str, b64_img: str | None, mode: str) -> None:
-    wait_msg = await message.answer("🎨 Создаю изображение, подожди 10–20 секунд...")
+    base_wait = "🎨 Создаю изображение"
+    wait_msg = await message.answer(f"{base_wait}...\n⏳ ▰▱▱▱▱")
+    anim_task = asyncio.create_task(run_loading_animation(wait_msg, base_wait, chat_action="upload_photo"))
     try:
         img_bytes, engine_label = await generate_image_smart(prompt, b64_img=b64_img)
+        anim_task.cancel()
 
         if mode == "daily":
             increment_daily_usage(user_id, "img_date", "img_count", FREE_IMG_PER_DAY)
@@ -890,7 +963,10 @@ async def execute_image_generation(message: types.Message, user_id: int, prompt:
             add_bot_finance(delta_balance=IMG_PRICE_STARS, delta_services=IMG_PRICE_STARS)
             status_line = f"Списано: <b>{IMG_PRICE_STARS} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
 
-        await wait_msg.delete()
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
         await message.answer_photo(
             BufferedInputFile(img_bytes, filename="neurokent_image.jpg"),
             caption=f"✨ Готово!\nДвижок: <b>{engine_label}</b>\n{status_line}",
@@ -898,10 +974,11 @@ async def execute_image_generation(message: types.Message, user_id: int, prompt:
             parse_mode="HTML",
         )
     except Exception as e:
+        anim_task.cancel()
         await wait_msg.edit_text(f"Ошибка генерации (звёзды не списаны): {e}", reply_markup=img_menu_kb(user_id))
 
 
-# --- ОЗВУЧКА EDGE-TTS И СМЕНА ГОЛОСА (8 ЭФФЕКТОВ) ---
+# --- ОЗВУЧКА EDGE-TTS (С РЕЗЕРВНЫМ GOOGLE TTS) И СМЕНА ГОЛОСА (8 ЭФФЕКТОВ) ---
 VOICE_EFFECTS = {
     "singer": (
         "🎤 Певец (сцена)",
@@ -968,21 +1045,51 @@ def get_ffmpeg_bin() -> str:
     raise FileNotFoundError("ffmpeg binary not found")
 
 
-async def synthesize_text_edge_tts(text: str, lang_code: str = "ru", gender: str = "female") -> bytes:
+async def synthesize_text_google_tts(text: str, lang_code: str = "ru") -> bytes:
+    tl = GTTS_LANGS.get(lang_code, "ru")
+    chunks = [text[i:i + 180] for i in range(0, len(text), 180)]
+    out = io.BytesIO()
+    timeout = aiohttp.ClientTimeout(total=30)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for chunk in chunks:
+            url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl={tl}&q={quote(chunk)}"
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Google TTS HTTP {resp.status}")
+                out.write(await resp.read())
+    data = out.getvalue()
+    if not data:
+        raise RuntimeError("Не удалось озвучить текст (резервный движок)")
+    return data
+
+
+async def synthesize_text_edge_tts(text: str, lang_code: str = "ru", gender: str = "female") -> tuple:
     clean = re.sub(r"\s+", " ", text).strip()[:2000]
     if not clean:
         raise RuntimeError("Пустой текст для озвучки")
     voice_map = EDGE_VOICES.get(lang_code, EDGE_VOICES["ru"])
     voice_name = voice_map.get(gender, voice_map["female"])
-    communicate = edge_tts.Communicate(clean, voice_name)
-    out = io.BytesIO()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            out.write(chunk["data"])
-    data = out.getvalue()
-    if not data:
-        raise RuntimeError("Не удалось озвучить текст")
-    return data
+
+    last_err = None
+    for attempt in range(2):
+        try:
+            communicate = edge_tts.Communicate(clean, voice_name)
+            out = io.BytesIO()
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    out.write(chunk["data"])
+            data = out.getvalue()
+            if data:
+                return data, False
+        except Exception as e:
+            last_err = e
+            logging.warning(f"edge-tts attempt {attempt + 1} failed: {e}")
+            await asyncio.sleep(0.8)
+
+    logging.warning(f"edge-tts failed, falling back to Google TTS: {last_err}")
+    gtts_bytes = await synthesize_text_google_tts(clean, lang_code=lang_code)
+    return gtts_bytes, True
 
 
 async def process_voice_effect(input_bytes: bytes, af_filter: str | None, in_ext: str = ".ogg") -> tuple:
@@ -1027,7 +1134,9 @@ async def execute_voice_effect(message: types.Message, user_id: int, effect_key:
         await message.answer("Сначала отправь голосовое, текст или файл!")
         return
 
-    wait_msg = await message.answer("🎙 Меняю голос, подожди пару секунд...")
+    base_wait = "🎙 Меняю голос"
+    wait_msg = await message.answer(f"{base_wait}...\n⏳ ▰▱▱▱▱")
+    anim_task = asyncio.create_task(run_loading_animation(wait_msg, base_wait, chat_action="record_voice"))
     effect_name, audio_filter, tts_gender, tts_filter = VOICE_EFFECTS[effect_key]
     try:
         if task["type"] == "audio":
@@ -1036,10 +1145,12 @@ async def execute_voice_effect(message: types.Message, user_id: int, effect_key:
             raw_audio, in_ext, af_to_use = buf.getvalue(), task.get("ext", ".ogg"), audio_filter
         else:
             lang = get_user_lang(user_id) or "ru"
-            raw_audio = await synthesize_text_edge_tts(task["text"], lang_code=lang, gender=tts_gender)
-            in_ext, af_to_use = ".mp3", tts_filter
+            raw_audio, used_fallback = await synthesize_text_edge_tts(task["text"], lang_code=lang, gender=tts_gender)
+            in_ext = ".mp3"
+            af_to_use = audio_filter if used_fallback else tts_filter
 
         result_bytes, is_voice_ogg = await process_voice_effect(raw_audio, af_to_use, in_ext=in_ext)
+        anim_task.cancel()
 
         if mode == "daily":
             increment_daily_usage(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
@@ -1054,12 +1165,16 @@ async def execute_voice_effect(message: types.Message, user_id: int, effect_key:
             status_line = f"Списано: <b>{VOICE_PRICE_STARS} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
 
         caption = f"✨ Готово! Голос: <b>{effect_name}</b>\n{status_line}"
-        await wait_msg.delete()
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
         if is_voice_ogg:
             await message.answer_voice(BufferedInputFile(result_bytes, filename="changed_voice.ogg"), caption=caption, reply_markup=voice_choice_kb(user_id), parse_mode="HTML")
         else:
             await message.answer_audio(BufferedInputFile(result_bytes, filename="changed_voice.mp3"), caption=caption, reply_markup=voice_choice_kb(user_id), parse_mode="HTML")
     except Exception as e:
+        anim_task.cancel()
         await wait_msg.edit_text(f"Ошибка при смене голоса (звёзды не списаны): {html.escape(str(e))}", parse_mode="HTML")
 
 
@@ -1269,7 +1384,46 @@ def build_ref_menu_text(user_id: int) -> tuple:
     return text, kb
 
 
-# --- КОМАНДЫ ---
+def build_profile_text_and_kb(user_id: int) -> tuple:
+    stars, played, total_won, total_wagered, _ = get_user_stats(user_id)
+    _, img_free = get_daily_quota(user_id, "img_date", "img_count", FREE_IMG_PER_DAY)
+    _, voice_free = get_daily_quota(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
+    rstat = get_ref_stats(user_id)
+    left_to_wd = max(0, MIN_WITHDRAW_STARS - stars)
+    wd_line = f"🎯 До вывода {MIN_WITHDRAW_STARS} ⭐ осталось: <b>{left_to_wd} ⭐</b>" if left_to_wd > 0 else f"✅ Баланс готов к выводу (от {MIN_WITHDRAW_STARS} ⭐)"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Кошелёк и вывод", callback_data="wallet_menu")],
+            [InlineKeyboardButton(text="👥 Пригласить друзей", callback_data="ref_menu")],
+            [InlineKeyboardButton(text=t(user_id, "btn_back"), callback_data="back_main")],
+        ]
+    )
+    text = (
+        f"👤 <b>Профиль</b>\n\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"💰 Баланс: <b>{stars} ⭐</b>\n"
+        f"{wd_line}\n"
+        f"🔄 Отыгрыш ставок: <b>{total_wagered}/{MIN_WAGER_FOR_WITHDRAW} ⭐</b>\n"
+        f"🎨 Фото сегодня: <b>{img_free}/{FREE_IMG_PER_DAY}</b> (+бонус: <b>{rstat['bonus_img']}</b>)\n"
+        f"🎙 Голос сегодня: <b>{voice_free}/{FREE_VOICE_PER_DAY}</b> (+бонус: <b>{rstat['bonus_voice']}</b>)\n"
+        f"👥 Друзей: <b>{rstat['count']}</b> | 🎲 Игр: <b>{played}</b> (выиграно: <b>{total_won} ⭐</b>)"
+    )
+    return text, kb
+
+
+def build_help_text() -> str:
+    return (
+        "ℹ️ <b>Возможности НейроКента:</b>\n\n"
+        "• <b>🤖 Нейросеть</b> — бесплатный безлимитный чат, решение задач по фото, файлы Word/Excel.\n"
+        f"• <b>🎨 Создать / Изменить фото</b> — генерация и редактирование фото без водяных знаков ({FREE_IMG_PER_DAY} бесплатно/день, далее <b>{IMG_PRICE_STARS} ⭐</b> с подтверждением).\n"
+        f"• <b>🎙 Смена голоса</b> — 8 голосов, {FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b> с подтверждением.\n"
+        f"• <b>🎁 Бонус</b> — заходи каждый день и забирай +{DAILY_BONUS_STARS} ⭐.\n"
+        f"• <b>⭐ Кошелёк</b> — вывод звёздами от <b>{MIN_WITHDRAW_STARS} ⭐</b>.\n"
+        "• <b>🆘 Поддержка</b> — анонимная связь с командой бота."
+    )
+
+
+# --- КОМАНДЫ ИЗ КНОПКИ «МЕНЮ» ---
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     parts = (message.text or "").split()
@@ -1327,6 +1481,101 @@ async def cmd_start(message: types.Message):
     )
 
 
+@dp.message(Command("ai"))
+async def cmd_ai(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    ai_mode_users.add(message.from_user.id)
+    await message.answer(t(message.from_user.id, "ai_prompt"), reply_markup=ai_menu_kb(message.from_user.id), parse_mode="HTML")
+
+
+@dp.message(Command("img"))
+async def cmd_img(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    img_mode_users.add(message.from_user.id)
+    _, free_left = get_daily_quota(message.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
+    bonus = get_bonus_count(message.from_user.id, "bonus_img")
+    stars = get_stars(message.from_user.id)
+    engine = "✨ Премиум-генератор (Gemini HD)" if GEMINI_API_KEY else "🎨 Базовый генератор (Flux)"
+    await message.answer(
+        t(message.from_user.id, "img_prompt", engine=engine, free=free_left, total=FREE_IMG_PER_DAY, bonus=bonus, price=IMG_PRICE_STARS, stars=stars),
+        reply_markup=img_menu_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("voice"))
+async def cmd_voice(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    voice_mode_users.add(message.from_user.id)
+    _, free_left = get_daily_quota(message.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
+    bonus = get_bonus_count(message.from_user.id, "bonus_voice")
+    stars = get_stars(message.from_user.id)
+    await message.answer(
+        t(message.from_user.id, "voice_prompt", free=free_left, total=FREE_VOICE_PER_DAY, bonus=bonus, price=VOICE_PRICE_STARS, stars=stars),
+        reply_markup=back_to_main_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("ref"))
+async def cmd_ref(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    text, kb = build_ref_menu_text(message.from_user.id)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(Command("wallet"))
+async def cmd_wallet(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    stars, _, _, total_wagered, _ = get_user_stats(message.from_user.id)
+    await message.answer(
+        f"⭐ <b>Кошелёк (только Telegram Stars)</b>\n\n"
+        f"💰 Твой баланс: <b>{stars} ⭐</b>\n"
+        f"🔄 Отыгрыш ставок: <b>{total_wagered}/{MIN_WAGER_FOR_WITHDRAW} ⭐</b>\n"
+        f"📤 Вывод: от <b>{MIN_WITHDRAW_STARS} ⭐</b>",
+        reply_markup=wallet_menu_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("games"))
+async def cmd_games(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    stars = get_stars(message.from_user.id)
+    bet = user_bets.get(message.from_user.id, 10)
+    left_wd = max(0, MIN_WITHDRAW_STARS - stars)
+    goal_text = f"🎯 До вывода {MIN_WITHDRAW_STARS} ⭐ осталось: <b>{left_wd} ⭐</b>" if left_wd > 0 else f"✅ Можно выводить (от {MIN_WITHDRAW_STARS} ⭐)!"
+    await message.answer(
+        f"🎮 <b>Мини-игры на звёзды</b>\n"
+        f"💰 Баланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>\n"
+        f"{goal_text}\n\n"
+        f"Выбери ставку (от {MIN_BET_STARS} до {MAX_BET_STARS} ⭐) и запускай игру:",
+        reply_markup=games_menu(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("balance"))
+async def cmd_balance(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    text, kb = build_profile_text_and_kb(message.from_user.id)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    await message.answer(build_help_text(), reply_markup=back_to_main_kb(message.from_user.id), parse_mode="HTML")
+
+
 @dp.message(Command("admin"))
 async def cmd_admin(message: types.Message):
     ensure_user(message.from_user)
@@ -1365,7 +1614,7 @@ async def cb_daily_menu(call: types.CallbackQuery):
             f"Каждый день ты можешь зайти в этот раздел и бесплатно забрать <b>+{DAILY_BONUS_STARS} ⭐</b> на баланс.\n"
             f"Нажми кнопку ниже, чтобы получить награду:"
         )
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(call, text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "daily_claim")
@@ -1401,12 +1650,12 @@ async def cb_daily_claim(call: types.CallbackQuery):
 async def cb_support_start(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     support_input_users.add(call.from_user.id)
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"🆘 <b>Служба поддержки НейроКента</b>\n\n"
         f"Опиши свой вопрос, проблему или предложение одним сообщением (до <b>{MAX_SUPPORT_LEN} символов</b>).\n"
         f"Обращение будет передано команде разработки, и ответ придёт прямо в этот чат.",
         reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -1419,7 +1668,7 @@ async def cb_dev_support_list(call: types.CallbackQuery):
     rows = cur.fetchall()
     if not rows:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="dev_menu")]])
-        return await call.message.edit_text("📩 <b>Открытых обращений в поддержку нет.</b>", reply_markup=kb, parse_mode="HTML")
+        return await safe_edit_or_send(call, "📩 <b>Открытых обращений в поддержку нет.</b>", reply_markup=kb)
 
     buttons = []
     lines = ["📩 <b>Открытые обращения в поддержку (последние 10):</b>\n"]
@@ -1431,7 +1680,7 @@ async def cb_dev_support_list(call: types.CallbackQuery):
             InlineKeyboardButton(text=f"✅ Закрыть #{tid}", callback_data=f"sup_close_{tid}"),
         ])
     buttons.append([InlineKeyboardButton(text="⬅️ В меню разработчика", callback_data="dev_menu")])
-    await call.message.edit_text("\n\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
+    await safe_edit_or_send(call, "\n\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 @dp.callback_query(F.data.startswith("sup_reply_"))
@@ -1446,13 +1695,13 @@ async def cb_sup_reply(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     dev_reply_target[call.from_user.id] = tid
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Отмена", callback_data="dev_support_list")]])
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"💬 <b>Анонимный ответ на обращение #{tid}</b>\n"
         f"От: {html.escape(row[1])}\n"
         f"Текст: <i>{html.escape(row[2])}</i>\n\n"
         f"Напиши текст ответа — пользователь получит его анонимно от лица поддержки:",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
@@ -1473,10 +1722,7 @@ async def cb_dev_menu(call: types.CallbackQuery):
     if not is_developer(call.from_user):
         return await call.answer("Доступно только разработчику!", show_alert=True)
     clear_user_modes(call.from_user.id)
-    try:
-        await call.message.edit_text(build_dev_menu_text(), reply_markup=dev_menu_kb(), parse_mode="HTML")
-    except Exception:
-        await call.answer("Данные актуальны")
+    await safe_edit_or_send(call, build_dev_menu_text(), reply_markup=dev_menu_kb())
 
 
 @dp.callback_query(F.data == "dev_give_stars")
@@ -1486,12 +1732,12 @@ async def cb_dev_give_stars(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     dev_give_input_users.add(call.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="dev_menu")]])
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         "🎁 <b>Выдача звёзд пользователю</b>\n\n"
         "Напиши юзернейм и сумму через пробел, например:\n"
         "<code>@username 500</code> или <code>@username -100</code>",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
@@ -1503,13 +1749,13 @@ async def cb_dev_withdraw_bot(call: types.CallbackQuery):
     fin = get_bot_finance()
     dev_withdraw_input_users.add(call.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="dev_menu")]])
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"💸 <b>Вывод звёзд из кассы бота</b>\n\n"
         f"🏦 В кассе бота: <b>{fin['bot_balance']} ⭐</b>\n"
         f"💳 Реальных оплат XTR: <b>{fin['xtr_received']} ⭐</b>\n\n"
         f"Введи сумму звёзд для списания из кассы бота на твой внутренний баланс:",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
@@ -1525,16 +1771,16 @@ async def cb_set_lang(call: types.CallbackQuery):
     stars = get_stars(call.from_user.id)
 
     if is_init:
-        await call.message.edit_text(
+        await safe_edit_or_send(
+            call,
             t(call.from_user.id, "welcome", name=html.escape(call.from_user.first_name or ""), stars=stars),
             reply_markup=main_menu(call.from_user.id),
-            parse_mode="HTML",
         )
     else:
-        await call.message.edit_text(
+        await safe_edit_or_send(
+            call,
             t(call.from_user.id, "lang_saved", lang=LANG_NAMES[lang_code]),
             reply_markup=main_menu(call.from_user.id),
-            parse_mode="HTML",
         )
 
 
@@ -1542,10 +1788,10 @@ async def cb_set_lang(call: types.CallbackQuery):
 async def cb_settings(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     lang = get_user_lang(call.from_user.id) or "ru"
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         t(call.from_user.id, "settings_title", lang=LANG_NAMES.get(lang, "🇷🇺 Русский")),
         reply_markup=lang_select_kb(first_time=False),
-        parse_mode="HTML",
     )
 
 
@@ -1553,10 +1799,10 @@ async def cb_settings(call: types.CallbackQuery):
 async def cb_back(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     stars = get_stars(call.from_user.id)
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         t(call.from_user.id, "main_menu", stars=stars),
         reply_markup=main_menu(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -1564,7 +1810,7 @@ async def cb_back(call: types.CallbackQuery):
 async def cb_ref_menu(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     text, kb = build_ref_menu_text(call.from_user.id)
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(call, text, reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("ref_claim_"))
@@ -1605,68 +1851,42 @@ async def cb_ref_claim(call: types.CallbackQuery):
 
 @dp.callback_query(F.data == "profile")
 async def cb_profile(call: types.CallbackQuery):
-    stars, played, total_won, total_wagered, _ = get_user_stats(call.from_user.id)
-    _, img_free = get_daily_quota(call.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
-    _, voice_free = get_daily_quota(call.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-    rstat = get_ref_stats(call.from_user.id)
-    left_to_wd = max(0, MIN_WITHDRAW_STARS - stars)
-    wd_line = f"🎯 До вывода {MIN_WITHDRAW_STARS} ⭐ осталось: <b>{left_to_wd} ⭐</b>" if left_to_wd > 0 else f"✅ Баланс готов к выводу (от {MIN_WITHDRAW_STARS} ⭐)"
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⭐ Кошелёк и вывод", callback_data="wallet_menu")],
-            [InlineKeyboardButton(text="👥 Пригласить друзей", callback_data="ref_menu")],
-            [InlineKeyboardButton(text=t(call.from_user.id, "btn_back"), callback_data="back_main")],
-        ]
-    )
-    await call.message.edit_text(
-        f"👤 <b>Профиль</b>\n\n"
-        f"🆔 ID: <code>{call.from_user.id}</code>\n"
-        f"💰 Баланс: <b>{stars} ⭐</b>\n"
-        f"{wd_line}\n"
-        f"🔄 Отыгрыш ставок: <b>{total_wagered}/{MIN_WAGER_FOR_WITHDRAW} ⭐</b>\n"
-        f"🎨 Фото сегодня: <b>{img_free}/{FREE_IMG_PER_DAY}</b> (+бонус: <b>{rstat['bonus_img']}</b>)\n"
-        f"🎙 Голос сегодня: <b>{voice_free}/{FREE_VOICE_PER_DAY}</b> (+бонус: <b>{rstat['bonus_voice']}</b>)\n"
-        f"👥 Друзей: <b>{rstat['count']}</b> | 🎲 Игр: <b>{played}</b> (выиграно: <b>{total_won} ⭐</b>)",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
+    text, kb = build_profile_text_and_kb(call.from_user.id)
+    await safe_edit_or_send(call, text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "help_menu")
 async def cb_help(call: types.CallbackQuery):
-    await call.message.edit_text(
-        "ℹ️ <b>Возможности НейроКента:</b>\n\n"
-        "• <b>🤖 Нейросеть</b> — бесплатный безлимитный чат, решение задач по фото, файлы Word/Excel.\n"
-        f"• <b>🎨 Создать / Изменить фото</b> — генерация и редактирование фото без водяных знаков ({FREE_IMG_PER_DAY} бесплатно/день, далее <b>{IMG_PRICE_STARS} ⭐</b> с подтверждением).\n"
-        f"• <b>🎙 Смена голоса</b> — 8 голосов, {FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b> с подтверждением.\n"
-        f"• <b>🎁 Бонус</b> — заходи каждый день и забирай +{DAILY_BONUS_STARS} ⭐.\n"
-        f"• <b>⭐ Кошелёк</b> — вывод звёздами от <b>{MIN_WITHDRAW_STARS} ⭐</b>.\n"
-        "• <b>🆘 Поддержка</b> — анонимная связь с командой бота.",
-        reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="HTML",
-    )
+    await safe_edit_or_send(call, build_help_text(), reply_markup=back_to_main_kb(call.from_user.id))
 
 
 # --- ПРОВЕРКА УСЛОВИЙ ВЫВОДА, КОШЕЛЁК И ДОСЬЕ ---
 def check_withdraw_eligibility(user_id: int) -> dict:
     stars, played, total_won, total_wagered, xtr_dep = get_user_stats(user_id)
     rstat = get_ref_stats(user_id)
+    is_dev = is_developer_by_id(user_id)
     is_donor = xtr_dep > 0
     errors = []
 
-    if stars < MIN_WITHDRAW_STARS:
-        errors.append(f"• Баланс меньше {MIN_WITHDRAW_STARS} ⭐ (сейчас {stars} ⭐, не хватает {MIN_WITHDRAW_STARS - stars} ⭐)")
-
-    if is_donor:
-        category = "💳 Игрок с пополнениями (XTR)"
-        rules_text = f"Минимум {MIN_WITHDRAW_STARS} ⭐ на балансе (отыгрыш для донатеров не требуется)"
+    if is_dev:
+        category = "👑 Разработчик (без ограничений)"
+        rules_text = "Без ограничений по отыгрышу и количеству игр"
+        if stars < 1:
+            errors.append("• Баланс пуст (0 ⭐)")
     else:
-        category = "🎁 Бонусный игрок (без пополнений XTR)"
-        rules_text = f"Минимум {MIN_WITHDRAW_STARS} ⭐ на балансе, отыгрыш от {MIN_WAGER_FOR_WITHDRAW} ⭐ и минимум {MIN_GAMES_FOR_BONUS_WD} игр"
-        if total_wagered < MIN_WAGER_FOR_WITHDRAW:
-            errors.append(f"• Не выполнен отыгрыш: {total_wagered}/{MIN_WAGER_FOR_WITHDRAW} ⭐ (нужно ещё {MIN_WAGER_FOR_WITHDRAW - total_wagered} ⭐ в ставках)")
-        if played < MIN_GAMES_FOR_BONUS_WD:
-            errors.append(f"• Мало сыгранных игр: {played}/{MIN_GAMES_FOR_BONUS_WD}")
+        if stars < MIN_WITHDRAW_STARS:
+            errors.append(f"• Баланс меньше {MIN_WITHDRAW_STARS} ⭐ (сейчас {stars} ⭐, не хватает {MIN_WITHDRAW_STARS - stars} ⭐)")
+
+        if is_donor:
+            category = "💳 Игрок с пополнениями (XTR)"
+            rules_text = f"Минимум {MIN_WITHDRAW_STARS} ⭐ на балансе (отыгрыш для донатеров не требуется)"
+        else:
+            category = "🎁 Бонусный игрок (без пополнений XTR)"
+            rules_text = f"Минимум {MIN_WITHDRAW_STARS} ⭐ на балансе, отыгрыш от {MIN_WAGER_FOR_WITHDRAW} ⭐ и минимум {MIN_GAMES_FOR_BONUS_WD} игр"
+            if total_wagered < MIN_WAGER_FOR_WITHDRAW:
+                errors.append(f"• Не выполнен отыгрыш: {total_wagered}/{MIN_WAGER_FOR_WITHDRAW} ⭐ (нужно ещё {MIN_WAGER_FOR_WITHDRAW - total_wagered} ⭐ в ставках)")
+            if played < MIN_GAMES_FOR_BONUS_WD:
+                errors.append(f"• Мало сыгранных игр: {played}/{MIN_GAMES_FOR_BONUS_WD}")
 
     return {
         "ok": len(errors) == 0,
@@ -1680,6 +1900,7 @@ def check_withdraw_eligibility(user_id: int) -> dict:
         "xtr_dep": xtr_dep,
         "ref_count": rstat["count"],
         "ref_stars": rstat["stars_earned"],
+        "min_amount": 1 if is_dev else MIN_WITHDRAW_STARS,
     }
 
 
@@ -1687,13 +1908,13 @@ def check_withdraw_eligibility(user_id: int) -> dict:
 async def cb_wallet_menu(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     stars, _, _, total_wagered, _ = get_user_stats(call.from_user.id)
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"⭐ <b>Кошелёк (только Telegram Stars)</b>\n\n"
         f"💰 Твой баланс: <b>{stars} ⭐</b>\n"
         f"🔄 Отыгрыш ставок: <b>{total_wagered}/{MIN_WAGER_FOR_WITHDRAW} ⭐</b>\n"
         f"📤 Вывод: от <b>{MIN_WITHDRAW_STARS} ⭐</b>",
         reply_markup=wallet_menu_kb(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -1703,23 +1924,23 @@ async def cb_wallet_withdraw(call: types.CallbackQuery):
     check = check_withdraw_eligibility(call.from_user.id)
     if not check["ok"]:
         reasons = "\n".join(check["errors"])
-        return await call.message.edit_text(
+        return await safe_edit_or_send(
+            call,
             f"❌ <b>Вывод пока недоступен</b>\n\n"
             f"📌 <b>Твой статус:</b> {check['category']}\n"
             f"📋 <b>Условия для вывода:</b> {check['rules_text']}\n\n"
             f"<b>Что нужно выполнить:</b>\n{reasons}",
             reply_markup=wallet_menu_kb(call.from_user.id),
-            parse_mode="HTML",
         )
 
     withdraw_input_users.add(call.from_user.id)
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"📤 <b>Заявка на вывод звёзд</b>\n\n"
         f"✅ Все условия соблюдены ({check['category']}).\n"
         f"Доступно: <b>{check['stars']} ⭐</b>\n"
-        f"Введи количество звёзд (целое число от <b>{MIN_WITHDRAW_STARS}</b> до <b>{check['stars']}</b>):",
+        f"Введи количество звёзд (целое число от <b>{check['min_amount']}</b> до <b>{check['stars']}</b>):",
         reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -1757,6 +1978,7 @@ async def cb_admin_withdraw_action(call: types.CallbackQuery):
             await bot.send_message(target_user_id, f"❌ Заявка на вывод <b>#{wd_id}</b> (<b>{amount} ⭐</b>) отклонена. Звёзды возвращены на баланс.", parse_mode="HTML")
         except Exception:
             pass
+    await call.answer()
 
 
 # --- МИНИ-ИГРЫ ---
@@ -1767,13 +1989,13 @@ async def cb_games(call: types.CallbackQuery):
     bet = user_bets.get(call.from_user.id, 10)
     left_wd = max(0, MIN_WITHDRAW_STARS - stars)
     goal_text = f"🎯 До вывода {MIN_WITHDRAW_STARS} ⭐ осталось: <b>{left_wd} ⭐</b>" if left_wd > 0 else f"✅ Можно выводить (от {MIN_WITHDRAW_STARS} ⭐)!"
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"🎮 <b>Мини-игры на звёзды</b>\n"
         f"💰 Баланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>\n"
         f"{goal_text}\n\n"
         f"Выбери ставку (от {MIN_BET_STARS} до {MAX_BET_STARS} ⭐) и запускай игру:",
         reply_markup=games_menu(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -1786,12 +2008,12 @@ async def cb_bet_custom(call: types.CallbackQuery):
     custom_bet_input_users.add(call.from_user.id)
     max_allowed = min(stars, MAX_BET_STARS)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад к играм", callback_data="games_menu")]])
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"✏️ <b>Своя ставка</b>\n\n"
         f"Твой баланс: <b>{stars} ⭐</b>\n"
         f"Напиши числом от <b>{MIN_BET_STARS}</b> до <b>{max_allowed}</b>:",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
@@ -1836,11 +2058,7 @@ async def play_mines_select(call: types.CallbackQuery):
             [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
         ]
     )
-    await call.message.edit_text(
-        f"💣 <b>Мины 4×4</b> | Ставка: <b>{bet} ⭐</b>\n\nВыбери сложность:",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
+    await safe_edit_or_send(call, f"💣 <b>Мины 4×4</b> | Ставка: <b>{bet} ⭐</b>\n\nВыбери сложность:", reply_markup=kb)
 
 
 def render_mines_board(session: dict, reveal_all: bool = False, hit_idx: int = -1) -> InlineKeyboardMarkup:
@@ -1905,11 +2123,11 @@ async def play_mines(call: types.CallbackQuery):
         session = {"bet": bet, "mines": mines, "opened": set(), "active": True, "mode": mode}
         mines_sessions[user_id] = session
 
-        await call.message.edit_text(
+        await safe_edit_or_send(
+            call,
             f"💣 <b>Мины 4×4 ({mode} мин)</b> | Ставка: <b>{bet} ⭐</b>\n"
             f"Открывай клетки по одной и забирай выигрыш в любой момент!",
             reply_markup=render_mines_board(session),
-            parse_mode="HTML",
         )
     finally:
         active_locks.discard(user_id)
@@ -1939,10 +2157,10 @@ async def cb_mine_open(call: types.CallbackQuery):
             bal = get_stars(user_id)
             record_game_stats(user_id, 0)
             add_bot_finance(delta_balance=bet, delta_games=bet)
-            return await call.message.edit_text(
+            return await safe_edit_or_send(
+                call,
                 f"💥 <b>БУМ! Ты попал на мину!</b>\nПроигрыш: <b>-{bet} ⭐</b> | Баланс: <b>{bal} ⭐</b>",
                 reply_markup=render_mines_board(session, reveal_all=True, hit_idx=idx),
-                parse_mode="HTML",
             )
 
         session["opened"].add(idx)
@@ -1954,18 +2172,18 @@ async def cb_mine_open(call: types.CallbackQuery):
             session["active"] = False
             bal = update_stars(user_id, win_now)
             record_game_stats(user_id, win_now)
-            return await call.message.edit_text(
+            return await safe_edit_or_send(
+                call,
                 f"🏆 <b>ВСЕ АЛМАЗЫ ОТКРЫТЫ!</b>\nВыигрыш: <b>+{win_now} ⭐</b> (x{mult:.2f}) | Баланс: <b>{bal} ⭐</b>",
                 reply_markup=render_mines_board(session, reveal_all=True),
-                parse_mode="HTML",
             )
 
         next_mult = mults[min(safe_cnt, len(mults) - 1)]
-        await call.message.edit_text(
+        await safe_edit_or_send(
+            call,
             f"💎 <b>Чисто! Алмазов: {safe_cnt}/{max_safe}</b>\n"
             f"Сейчас: <b>x{mult:.2f}</b> (<b>{win_now} ⭐</b>) | Следующая: <b>x{next_mult:.2f}</b>",
             reply_markup=render_mines_board(session),
-            parse_mode="HTML",
         )
     finally:
         active_locks.discard(user_id)
@@ -1991,12 +2209,12 @@ async def cb_mine_cashout(call: types.CallbackQuery):
         bal = update_stars(user_id, win_now)
         record_game_stats(user_id, win_now)
 
-        await call.message.edit_text(
+        await safe_edit_or_send(
+            call,
             f"💰 <b>Выигрыш забран!</b>\n"
             f"Алмазов: <b>{safe_cnt}</b> | Множитель: <b>x{mult:.2f}</b>\n"
             f"Зачислено: <b>+{win_now} ⭐</b> | Баланс: <b>{bal} ⭐</b>",
             reply_markup=render_mines_board(session, reveal_all=True),
-            parse_mode="HTML",
         )
     finally:
         active_locks.discard(user_id)
@@ -2016,10 +2234,10 @@ async def play_coin_menu(call: types.CallbackQuery):
             [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
         ]
     )
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"🪙 <b>Монетка (x1.75)</b>\nСтавка: <b>{bet} ⭐</b> | Баланс: <b>{stars} ⭐</b>\n\nВыбери сторону:",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
@@ -2039,7 +2257,7 @@ async def cb_coin_flip(call: types.CallbackQuery):
         update_stars(user_id, -bet)
         add_wager(user_id, bet)
 
-        await call.message.edit_text(f"🪙 Ставка <b>{bet} ⭐</b> на <b>{pick_label}</b>\n\n💫 Подбрасываем...", parse_mode="HTML")
+        await safe_edit_or_send(call, f"🪙 Ставка <b>{bet} ⭐</b> на <b>{pick_label}</b>\n\n💫 Подбрасываем...")
         await asyncio.sleep(0.6)
         result = random.choice(["heads", "tails"])
         res_label = "🦅 Орёл" if result == "heads" else "🪙 Решка"
@@ -2096,12 +2314,12 @@ def dice_choice_kb(bet: int) -> InlineKeyboardMarkup:
 async def play_dice_menu(call: types.CallbackQuery):
     bet = user_bets.get(call.from_user.id, 10)
     stars = get_stars(call.from_user.id)
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"🎲 <b>Кубик</b> | Ставка: <b>{bet} ⭐</b> | Баланс: <b>{stars} ⭐</b>\n\n"
         f"• <b>4–6</b> или <b>1–3</b> → <b>x1.75</b>\n"
         f"• <b>Точное число (1–6)</b> → <b>x4.0</b>",
         reply_markup=dice_choice_kb(bet),
-        parse_mode="HTML",
     )
 
 
@@ -2160,13 +2378,13 @@ async def play_slots_menu(call: types.CallbackQuery):
             [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
         ]
     )
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"🎰 <b>Слот-машина</b> | Ставка: <b>{bet} ⭐</b> | Баланс: <b>{stars} ⭐</b>\n\n"
         f"• <b>7️⃣ 7️⃣ 7️⃣</b> — Джекпот <b>x5</b>\n"
         f"• <b>3 одинаковых</b> — <b>x2.5</b>\n"
         f"• <b>Две семёрки (7️⃣ 7️⃣)</b> — <b>x1.3</b>",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
@@ -2238,7 +2456,7 @@ async def cb_buy_stars(call: types.CallbackQuery):
             [InlineKeyboardButton(text=t(call.from_user.id, "btn_back"), callback_data="back_main")],
         ]
     )
-    await call.message.edit_text("⭐ Выбери пакет Telegram Stars или введи свою сумму:", reply_markup=kb)
+    await safe_edit_or_send(call, "⭐ Выбери пакет Telegram Stars или введи свою сумму:", reply_markup=kb)
 
 
 @dp.callback_query(F.data == "topup_custom")
@@ -2246,17 +2464,18 @@ async def cb_topup_custom(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     custom_topup_input_users.add(call.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="buy_stars")]])
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         f"✏️ <b>Своя сумма пополнения</b>\n\n"
         f"Введи целое число звёзд (от <b>{MIN_TOPUP_STARS}</b> до <b>{MAX_TOPUP_STARS}</b>):",
         reply_markup=kb,
-        parse_mode="HTML",
     )
 
 
 @dp.callback_query(F.data.startswith("direct_"))
 async def cb_send_invoice(call: types.CallbackQuery):
     amount = int(call.data.split("_")[1])
+    await call.answer()
     await call.message.answer_invoice(
         title=f"Пополнение на {amount} ⭐",
         description=f"Покупка {amount} звёзд в боте НейроКент",
@@ -2264,7 +2483,6 @@ async def cb_send_invoice(call: types.CallbackQuery):
         currency="XTR",
         prices=[LabeledPrice(label=f"{amount} звёзд", amount=amount)],
     )
-    await call.answer()
 
 
 @dp.pre_checkout_query()
@@ -2299,7 +2517,7 @@ async def on_payment(message: types.Message):
 async def cb_ai_start(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     ai_mode_users.add(call.from_user.id)
-    await call.message.edit_text(t(call.from_user.id, "ai_prompt"), reply_markup=ai_menu_kb(call.from_user.id), parse_mode="HTML")
+    await safe_edit_or_send(call, t(call.from_user.id, "ai_prompt"), reply_markup=ai_menu_kb(call.from_user.id))
 
 
 @dp.callback_query(F.data == "img_start")
@@ -2309,11 +2527,11 @@ async def cb_img_start(call: types.CallbackQuery):
     _, free_left = get_daily_quota(call.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
     bonus = get_bonus_count(call.from_user.id, "bonus_img")
     stars = get_stars(call.from_user.id)
-    engine = "✨ Премиум-генератор (Gemini HD)" if GEMINI_API_KEY else "🎨 Базовый генератор (Стандарт)"
-    await call.message.edit_text(
+    engine = "✨ Премиум-генератор (Gemini HD)" if GEMINI_API_KEY else "🎨 Базовый генератор (Flux)"
+    await safe_edit_or_send(
+        call,
         t(call.from_user.id, "img_prompt", engine=engine, free=free_left, total=FREE_IMG_PER_DAY, bonus=bonus, price=IMG_PRICE_STARS, stars=stars),
         reply_markup=img_menu_kb(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -2324,10 +2542,10 @@ async def cb_voice_start(call: types.CallbackQuery):
     _, free_left = get_daily_quota(call.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
     bonus = get_bonus_count(call.from_user.id, "bonus_voice")
     stars = get_stars(call.from_user.id)
-    await call.message.edit_text(
+    await safe_edit_or_send(
+        call,
         t(call.from_user.id, "voice_prompt", free=free_left, total=FREE_VOICE_PER_DAY, bonus=bonus, price=VOICE_PRICE_STARS, stars=stars),
         reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -2349,7 +2567,11 @@ async def cb_confirm_paid_img(call: types.CallbackQuery):
             return await call.answer("Запрос устарел. Отправь текст или фото снова.", show_alert=True)
         if get_stars(user_id) < IMG_PRICE_STARS:
             return await call.answer(f"Недостаточно звёзд (нужно {IMG_PRICE_STARS} ⭐)!", show_alert=True)
-        await call.message.delete()
+        await call.answer()
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
         await execute_image_generation(call.message, user_id, req["prompt"], req["b64_img"], mode="paid")
     finally:
         active_locks.discard(user_id)
@@ -2358,7 +2580,7 @@ async def cb_confirm_paid_img(call: types.CallbackQuery):
 @dp.callback_query(F.data == "cancel_paid_img")
 async def cb_cancel_paid_img(call: types.CallbackQuery):
     pending_paid_img.pop(call.from_user.id, None)
-    await call.message.edit_text("❌ Генерация отменена, звёзды не списаны.", reply_markup=img_menu_kb(call.from_user.id))
+    await safe_edit_or_send(call, "❌ Генерация отменена, звёзды не списаны.", reply_markup=img_menu_kb(call.from_user.id))
 
 
 @dp.callback_query(F.data == "confirm_paid_voice")
@@ -2373,7 +2595,11 @@ async def cb_confirm_paid_voice(call: types.CallbackQuery):
             return await call.answer("Запрос устарел. Выбери голос снова.", show_alert=True)
         if get_stars(user_id) < VOICE_PRICE_STARS:
             return await call.answer(f"Недостаточно звёзд (нужно {VOICE_PRICE_STARS} ⭐)!", show_alert=True)
-        await call.message.delete()
+        await call.answer()
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
         await execute_voice_effect(call.message, user_id, req["effect_key"], mode="paid")
     finally:
         active_locks.discard(user_id)
@@ -2382,7 +2608,7 @@ async def cb_confirm_paid_voice(call: types.CallbackQuery):
 @dp.callback_query(F.data == "cancel_paid_voice")
 async def cb_cancel_paid_voice(call: types.CallbackQuery):
     pending_paid_voice.pop(call.from_user.id, None)
-    await call.message.edit_text("❌ Смена голоса отменена, звёзды не списаны.", reply_markup=voice_choice_kb(call.from_user.id))
+    await safe_edit_or_send(call, "❌ Смена голоса отменена, звёзды не списаны.", reply_markup=voice_choice_kb(call.from_user.id))
 
 
 def voice_price_label(user_id: int) -> str:
@@ -2507,7 +2733,9 @@ async def handle_photo_task(message: types.Message):
     if not ai_client:
         return await message.answer("⚠️ ИИ не подключён.")
 
-    wait_msg = await message.answer("🔍 Решаю задание с фото...")
+    base_wait = "🔍 Решаю задание с фото"
+    wait_msg = await message.answer(f"{base_wait}...\n⏳ ▰▱▱▱▱")
+    anim_task = asyncio.create_task(run_loading_animation(wait_msg, base_wait, chat_action="typing"))
     try:
         buf = io.BytesIO()
         await bot.download(message.photo[-1], destination=buf)
@@ -2525,6 +2753,7 @@ async def handle_photo_task(message: types.Message):
             model=AI_VISION_MODEL,
             messages=[{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}]}],
         )
+        anim_task.cancel()
         reply = (resp.choices[0].message.content or "").strip() or "Не удалось прочитать задание на фото."
         if len(reply) <= 4000:
             await wait_msg.edit_text(reply, reply_markup=ai_menu_kb(user_id))
@@ -2532,6 +2761,7 @@ async def handle_photo_task(message: types.Message):
             await wait_msg.edit_text(reply[:4000])
             await message.answer(reply[4000:8000], reply_markup=ai_menu_kb(user_id))
     except Exception as e:
+        anim_task.cancel()
         await wait_msg.edit_text(f"Ошибка при решении по фото: {e}", reply_markup=ai_menu_kb(user_id))
 
 
@@ -2565,12 +2795,15 @@ async def handle_document_task(message: types.Message):
     if not ai_client:
         return await message.answer("⚠️ ИИ не подключён.")
 
-    wait_msg = await message.answer(f"📂 Читаю файл <code>{html.escape(fname)}</code>...", parse_mode="HTML")
+    base_wait = f"📂 Читаю файл {fname}"
+    wait_msg = await message.answer(f"{base_wait}...\n⏳ ▰▱▱▱▱")
+    anim_task = asyncio.create_task(run_loading_animation(wait_msg, base_wait, chat_action="typing"))
     try:
         buf = io.BytesIO()
         await bot.download(doc, destination=buf)
         content = extract_text_from_file(fname, buf.getvalue())
         if not content.strip():
+            anim_task.cancel()
             return await wait_msg.edit_text("⚠️ Поддерживаются `.docx`, `.xlsx`, `.txt`, `.csv`, `.md`.", reply_markup=ai_menu_kb(user_id))
 
         task_text = (message.caption or "Проанализируй этот файл и помоги с ним.").strip()
@@ -2581,6 +2814,7 @@ async def handle_document_task(message: types.Message):
                 {"role": "user", "content": f"Задача: {task_text}\n\nСодержимое ({fname}):\n{content}"},
             ],
         )
+        anim_task.cancel()
         reply = (resp.choices[0].message.content or "").strip()
         if len(reply) <= 4000:
             await wait_msg.edit_text(reply, reply_markup=ai_menu_kb(user_id))
@@ -2588,6 +2822,7 @@ async def handle_document_task(message: types.Message):
             await wait_msg.edit_text(reply[:4000])
             await message.answer(reply[4000:8000], reply_markup=ai_menu_kb(user_id))
     except Exception as e:
+        anim_task.cancel()
         await wait_msg.edit_text(f"Ошибка при обработке файла: {e}", reply_markup=ai_menu_kb(user_id))
 
 
@@ -2756,10 +2991,11 @@ async def handle_text_modes(message: types.Message):
     # 1. Заявка на вывод звёзд (повторная проверка + полное досье админу)
     if user_id in withdraw_input_users:
         raw_amt = message.text.strip()
-        if not raw_amt.isdigit():
-            return await message.answer(f"Введи сумму целым числом (от {MIN_WITHDRAW_STARS}).")
-        amount = int(raw_amt)
         check = check_withdraw_eligibility(user_id)
+        min_amt = check["min_amount"]
+        if not raw_amt.isdigit():
+            return await message.answer(f"Введи сумму целым числом (от {min_amt}).")
+        amount = int(raw_amt)
 
         if not check["ok"]:
             withdraw_input_users.discard(user_id)
@@ -2769,8 +3005,8 @@ async def handle_text_modes(message: types.Message):
                 reply_markup=main_menu(user_id),
                 parse_mode="HTML",
             )
-        if amount < MIN_WITHDRAW_STARS:
-            return await message.answer(f"Минимум для вывода — <b>{MIN_WITHDRAW_STARS} ⭐</b>.", parse_mode="HTML")
+        if amount < min_amt:
+            return await message.answer(f"Минимум для вывода — <b>{min_amt} ⭐</b>.", parse_mode="HTML")
         if amount > check["stars"]:
             return await message.answer(f"Недостаточно звёзд. Баланс: <b>{check['stars']} ⭐</b>.", parse_mode="HTML")
 
@@ -2862,7 +3098,9 @@ async def handle_text_modes(message: types.Message):
         return await message.answer("⏳ Подожди пару секунд перед следующим вопросом.")
     ai_last_msg_time[user_id] = now
 
-    wait_msg = await message.answer("💭 Думаю...")
+    base_wait = "💭 Думаю"
+    wait_msg = await message.answer(f"{base_wait}...\n⏳ ▰▱▱▱▱")
+    anim_task = asyncio.create_task(run_loading_animation(wait_msg, base_wait, chat_action="typing"))
     history = chat_histories.setdefault(user_id, [])
     history.append({"role": "user", "content": message.text})
     if len(history) > 6:
@@ -2874,6 +3112,7 @@ async def handle_text_modes(message: types.Message):
             model=AI_MODEL,
             messages=[{"role": "system", "content": build_ai_system_prompt(user_id)}] + history,
         )
+        anim_task.cancel()
         reply = resp.choices[0].message.content or ""
         data = extract_json_payload(reply)
 
@@ -2884,14 +3123,20 @@ async def handle_text_modes(message: types.Message):
                 fname = str(data.get("filename") or "document.docx").strip()
                 if not fname.endswith(".docx"):
                     fname += ".docx"
-                await wait_msg.delete()
+                try:
+                    await wait_msg.delete()
+                except Exception:
+                    pass
                 return await message.answer_document(BufferedInputFile(buf.getvalue(), filename=fname), caption=f"📄 Готово: <code>{html.escape(fname)}</code>", reply_markup=ai_menu_kb(user_id), parse_mode="HTML")
             if file_type == "xlsx":
                 buf = build_xlsx(data)
                 fname = str(data.get("filename") or "table.xlsx").strip()
                 if not fname.endswith(".xlsx"):
                     fname += ".xlsx"
-                await wait_msg.delete()
+                try:
+                    await wait_msg.delete()
+                except Exception:
+                    pass
                 return await message.answer_document(BufferedInputFile(buf.getvalue(), filename=fname), caption=f"📊 Готово: <code>{html.escape(fname)}</code>", reply_markup=ai_menu_kb(user_id), parse_mode="HTML")
 
         history.append({"role": "assistant", "content": reply})
@@ -2901,6 +3146,7 @@ async def handle_text_modes(message: types.Message):
             await wait_msg.edit_text(reply[:4000])
             await message.answer(reply[4000:8000], reply_markup=ai_menu_kb(user_id))
     except Exception as e:
+        anim_task.cancel()
         await wait_msg.edit_text(f"Ошибка ИИ: {e}", reply_markup=ai_menu_kb(user_id))
 
 
