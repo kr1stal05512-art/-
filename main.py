@@ -80,7 +80,7 @@ AI_SYSTEM_PROMPT = """Ты — полезный ИИ-ассистент «Ней
 Во всех остальных случаях отвечай обычным понятным текстом без JSON."""
 
 
-# --- БАЗА ДАННЫХ SQLITE ---
+# --- БАЗА ДАННЫХ SQLITE (С АВТООБНОВЛЕНИЕМ СТАРОЙ БД) ---
 conn = sqlite3.connect(DB_PATH)
 cur = conn.cursor()
 cur.execute("""
@@ -94,6 +94,21 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TEXT DEFAULT ''
 )
 """)
+conn.commit()
+
+# Добавляем недостающие колонки, если осталась старая база bot.db
+cur.execute("PRAGMA table_info(users)")
+existing_cols = {row[1] for row in cur.fetchall()}
+migrations = {
+    "username": "TEXT DEFAULT ''",
+    "first_name": "TEXT DEFAULT ''",
+    "games_played": "INTEGER DEFAULT 0",
+    "total_won": "INTEGER DEFAULT 0",
+    "created_at": "TEXT DEFAULT ''",
+}
+for col_name, col_def in migrations.items():
+    if col_name not in existing_cols:
+        cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
 conn.commit()
 
 
@@ -136,8 +151,8 @@ def record_game_stats(user_id: int, won_amount: int) -> None:
     cur.execute(
         """
         UPDATE users
-        SET games_played = games_played + 1,
-            total_won = total_won + ?
+        SET games_played = COALESCE(games_played, 0) + 1,
+            total_won = COALESCE(total_won, 0) + ?
         WHERE user_id = ?
         """,
         (max(0, won_amount), user_id),
@@ -148,7 +163,7 @@ def record_game_stats(user_id: int, won_amount: int) -> None:
 def get_user_stats(user_id: int) -> tuple:
     stars = get_stars(user_id)
     cur.execute(
-        "SELECT games_played, total_won FROM users WHERE user_id = ?",
+        "SELECT COALESCE(games_played, 0), COALESCE(total_won, 0) FROM users WHERE user_id = ?",
         (user_id,),
     )
     row = cur.fetchone()
@@ -219,7 +234,7 @@ def build_xlsx(data: dict) -> io.BytesIO:
         if isinstance(row, list):
             ws.append([val if isinstance(val, (int, float)) else str(val) for val in row])
 
-    # Автоподбор ширины колонок по содержимому
+    # Автоподбор ширины колонок
     for column_cells in ws.columns:
         max_len = 0
         col_letter = column_cells[0].column_letter
@@ -454,6 +469,8 @@ async def cb_games(call: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("bet_"))
 async def cb_set_bet(call: types.CallbackQuery):
     bet = int(call.data.split("_")[1])
+    if user_bets.get(call.from_user.id, 10) == bet:
+        return await call.answer()
     if bet in BET_OPTIONS:
         user_bets[call.from_user.id] = bet
     await cb_games(call)
@@ -663,7 +680,7 @@ async def handle_ai_chat(message: types.Message):
     ensure_user(message.from_user)
     user_id = message.from_user.id
 
-    if user_id not in ai_mode_users:
+    if user_id not in ai_mode_users or message.text.startswith("/"):
         return
 
     if not ai_client:
