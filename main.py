@@ -7,6 +7,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sqlite3
 import tempfile
 from datetime import datetime
@@ -56,6 +57,7 @@ voice_mode_users = set()
 withdraw_input_users = set()
 pending_voice_tasks = {}   # user_id: {"type": "audio"|"text", "file_id": ..., "text": ...}
 user_bets = {}             # user_id: текущая ставка
+mines_sessions = {}        # user_id: активная игра в мины
 chat_histories = {}        # user_id: история диалога с ИИ
 
 START_BONUS = 25
@@ -71,6 +73,8 @@ REF_REWARD_VOICE = 1
 BET_OPTIONS = [10, 15, 20, 25, 36, 50, 100, 200]
 TOPUP_OPTIONS = [15, 25, 36, 50, 100, 150, 200]
 AUDIO_EXTS = (".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".flac")
+MINES_MULTS = [1.20, 1.45, 1.75, 2.15, 2.65, 3.30, 4.10, 5.15, 6.50, 8.30, 10.70, 14.00, 19.00]
+SLOT_SYMBOLS = ["🍫", "🍇", "🍋", "7️⃣"]
 
 LANG_NAMES = {
     "ru": "🇷🇺 Русский",
@@ -286,16 +290,23 @@ for col_name, col_def in migrations.items():
 conn.commit()
 
 
-def ensure_user(user: types.User, referred_by: int = 0) -> bool:
-    """Возвращает True, если пользователь зарегистрировался впервые."""
-    cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,))
-    if cur.fetchone() is None:
+def ensure_user(user: types.User, referred_by: int = 0) -> str:
+    """
+    Возвращает:
+    - 'new_ref': новый пользователь пришёл по реф-ссылке (начислено 1 раз)
+    - 'existing_ref': пользователь уже заходил в бот ранее без реферера, но теперь перешёл по ссылке (начислено 1 раз)
+    - 'ok': обычный вход
+    """
+    cur.execute("SELECT user_id, COALESCE(referred_by, 0) FROM users WHERE user_id = ?", (user.id,))
+    row = cur.fetchone()
+    valid_ref = referred_by if (referred_by and referred_by != user.id) else 0
+    if valid_ref:
+        cur.execute("SELECT user_id FROM users WHERE user_id = ?", (valid_ref,))
+        if cur.fetchone() is None:
+            valid_ref = 0
+
+    if row is None:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        valid_ref = referred_by if (referred_by and referred_by != user.id) else 0
-        if valid_ref:
-            cur.execute("SELECT user_id FROM users WHERE user_id = ?", (valid_ref,))
-            if cur.fetchone() is None:
-                valid_ref = 0
         cur.execute(
             """
             INSERT INTO users (user_id, username, first_name, stars, games_played, total_won, created_at, referred_by)
@@ -313,14 +324,32 @@ def ensure_user(user: types.User, referred_by: int = 0) -> bool:
                 """,
                 (valid_ref,),
             )
+            conn.commit()
+            return "new_ref"
         conn.commit()
-        return True
+        return "ok"
+
+    current_ref = row[1]
     cur.execute(
         "UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
         (user.username or "", user.first_name or "", user.id),
     )
+    if valid_ref and current_ref == 0:
+        cur.execute("UPDATE users SET referred_by = ? WHERE user_id = ?", (valid_ref, user.id))
+        cur.execute(
+            """
+            UPDATE users
+            SET ref_count = COALESCE(ref_count, 0) + 1,
+                ref_unclaimed = COALESCE(ref_unclaimed, 0) + 1
+            WHERE user_id = ?
+            """,
+            (valid_ref,),
+        )
+        conn.commit()
+        return "existing_ref"
+
     conn.commit()
-    return False
+    return "ok"
 
 
 def get_user_display(user_id: int) -> str:
@@ -602,11 +631,25 @@ async def fetch_generated_image(prompt: str) -> bytes:
 
 
 VOICE_EFFECTS = {
-    "bass": ("🐻 Глубокий бас", "asetrate=48000*0.75,aresample=48000,atempo=1.25"),
-    "chipmunk": ("🐿 Бурундук", "asetrate=48000*1.45,aresample=48000,atempo=0.75"),
-    "robot": ("🤖 Робот", "afftfilt=real='hypot(re,im)*sin(0)':imag='hypot(re,im)*cos(0)':win_size=512:overlap=0.75"),
-    "radio": ("📻 Рация", "highpass=f=300,lowpass=f=2800,acrusher=.1:1:64:0:log"),
+    "bass": ("🐻 Глубокий бас", "aresample=48000,asetrate=48000*0.75,aresample=48000,atempo=1.25"),
+    "chipmunk": ("🐿 Бурундук", "aresample=48000,asetrate=48000*1.45,aresample=48000,atempo=0.72"),
+    "robot": ("🤖 Робот", "aresample=48000,vibrato=f=55:d=0.9,aecho=0.8:0.88:12:0.5"),
+    "radio": ("📻 Рация", "aresample=48000,highpass=f=350,lowpass=f=2500,volume=1.8"),
 }
+
+
+def get_ffmpeg_bin() -> str:
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            return exe
+    except Exception:
+        pass
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return sys_ffmpeg
+    raise FileNotFoundError("ffmpeg binary not found")
 
 
 def split_tts_chunks(text: str, max_len: int = 180) -> list:
@@ -642,26 +685,40 @@ async def synthesize_text_to_mp3(text: str, lang_code: str = "ru") -> bytes:
     return b"".join(audio_parts)
 
 
-async def process_voice_effect(input_bytes: bytes, effect_key: str, in_ext: str = ".ogg") -> bytes:
+async def process_voice_effect(input_bytes: bytes, effect_key: str, in_ext: str = ".ogg") -> tuple:
+    """Возвращает (audio_bytes, is_voice_ogg)."""
     _, af_filter = VOICE_EFFECTS[effect_key]
-    with tempfile.NamedTemporaryFile(suffix=in_ext, delete=False) as fin, tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as fout:
+    ffmpeg_bin = get_ffmpeg_bin()
+
+    with tempfile.NamedTemporaryFile(suffix=in_ext, delete=False) as fin, \
+         tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as fout_ogg, \
+         tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as fout_mp3:
         in_path = fin.name
-        out_path = fout.name
+        out_ogg = fout_ogg.name
+        out_mp3 = fout_mp3.name
         fin.write(input_bytes)
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", in_path, "-af", af_filter, "-c:a", "libopus", out_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(stderr.decode("utf-8", errors="ignore")[-200:])
-        with open(out_path, "rb") as f:
-            return f.read()
+        attempts = [
+            (["-vn", "-af", af_filter, "-ar", "48000", "-ac", "1", "-c:a", "libopus", out_ogg], out_ogg, True),
+            (["-vn", "-af", af_filter, "-ar", "48000", "-ac", "1", "-c:a", "opus", "-strict", "-2", out_ogg], out_ogg, True),
+            (["-vn", "-af", af_filter, "-ar", "44100", "-ac", "1", "-c:a", "libmp3lame", out_mp3], out_mp3, False),
+        ]
+        last_err = ""
+        for args, out_path, is_voice in attempts:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin, "-y", "-i", in_path, *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                with open(out_path, "rb") as f:
+                    return f.read(), is_voice
+            last_err = stderr.decode("utf-8", errors="ignore")[-250:]
+        raise RuntimeError(last_err or "Не удалось обработать аудио")
     finally:
-        for p in (in_path, out_path):
+        for p in (in_path, out_ogg, out_mp3):
             if os.path.exists(p):
                 os.remove(p)
 
@@ -718,12 +775,12 @@ def games_menu(user_id: int) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=f"{'✅' if bet == b else ''}{b}⭐", callback_data=f"bet_{b}") for b in BET_OPTIONS[:4]],
             [InlineKeyboardButton(text=f"{'✅' if bet == b else ''}{b}⭐", callback_data=f"bet_{b}") for b in BET_OPTIONS[4:]],
             [
-                InlineKeyboardButton(text="🪙 Монетка (x1.85)", callback_data="play_coin"),
-                InlineKeyboardButton(text="🎲 Кубик 4-6 (x1.85)", callback_data="play_dice"),
+                InlineKeyboardButton(text="💣 Мины (поле 4×4)", callback_data="play_mines"),
+                InlineKeyboardButton(text="🪙 Монетка (выбор)", callback_data="play_coin"),
             ],
             [
-                InlineKeyboardButton(text="💣 Мины 3/5 (x1.50)", callback_data="play_mines"),
-                InlineKeyboardButton(text="🎰 Слоты (до x5)", callback_data="play_slots"),
+                InlineKeyboardButton(text="🎲 Кубик (выбор)", callback_data="play_dice"),
+                InlineKeyboardButton(text="🎰 Слоты (рычаг)", callback_data="play_slots"),
             ],
             [
                 InlineKeyboardButton(text=t(user_id, "btn_topup"), callback_data="buy_stars"),
@@ -803,7 +860,7 @@ def build_ref_menu_text(user_id: int) -> tuple:
     ref_link = f"https://t.me/{BOT_USERNAME_CACHE}?start=ref_{user_id}" if BOT_USERNAME_CACHE else f"/start ref_{user_id}"
     text = (
         f"👥 <b>Реферальная программа</b>\n\n"
-        f"Приглашай друзей по своей ссылке и за <b>каждого</b> приглашённого выбирай 1 из 3 наград:\n"
+        f"Приглашай друзей по своей ссылке (засчитывается 1 раз даже если друг уже заходил в бот) и за <b>каждого</b> выбирай награду:\n"
         f"• <b>+{REF_REWARD_STARS} ⭐</b> на баланс\n"
         f"• <b>+{REF_REWARD_IMG} бесплатные генерации фото</b>\n"
         f"• <b>+{REF_REWARD_VOICE} бесплатная смена голоса</b>\n\n"
@@ -832,25 +889,26 @@ async def cmd_start(message: types.Message):
         if raw_id.isdigit():
             referred_by = int(raw_id)
 
-    is_new = ensure_user(message.from_user, referred_by=referred_by)
+    ref_status = ensure_user(message.from_user, referred_by=referred_by)
     clear_user_modes(message.from_user.id)
 
-    if is_new and referred_by and referred_by != message.from_user.id:
+    if ref_status in ("new_ref", "existing_ref") and referred_by and referred_by != message.from_user.id:
         inviter_stats = get_ref_stats(referred_by)
+        tag_note = " (новый пользователь)" if ref_status == "new_ref" else " (засчитано 1 раз по ссылке)"
         if inviter_stats["count"] > 0:
             try:
                 await bot.send_message(
                     referred_by,
-                    f"🎉 По твоей ссылке пришёл новый пользователь: {get_user_display(message.from_user.id)}!\n"
+                    f"🎉 По твоей ссылке засчитан пользователь: {get_user_display(message.from_user.id)}!\n"
                     f"Всего приглашено: <b>{inviter_stats['count']}</b> | Доступно наград: <b>{inviter_stats['unclaimed']}</b>\n\n"
-                    f"Выбери награду за приглашённого:",
+                    f"Выбери награду:",
                     reply_markup=ref_reward_kb(referred_by, include_back=True),
                     parse_mode="HTML",
                 )
             except Exception:
                 pass
             await notify_admin(
-                f"👥 <b>Новое приглашение в боте!</b>\n\n"
+                f"👥 <b>Новое приглашение в боте{tag_note}!</b>\n\n"
                 f"🔹 Пригласил: {get_user_display(referred_by)}\n"
                 f"🔸 Пришёл: {get_user_display(message.from_user.id)}\n"
                 f"📊 У пригласившего всего друзей: <b>{inviter_stats['count']}</b>\n"
@@ -978,7 +1036,8 @@ async def cmd_games(message: types.Message):
     stars = get_stars(message.from_user.id)
     bet = user_bets.get(message.from_user.id, 10)
     await message.answer(
-        f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>",
+        f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>\n\n"
+        f"Выбери ставку и запускай игру:",
         reply_markup=games_menu(message.from_user.id),
         parse_mode="HTML",
     )
@@ -1023,7 +1082,7 @@ async def cmd_help(message: types.Message):
         f"• <b>🎙 Смена голоса</b> — голосовое, текст или файл в 4 голоса ({FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b>).\n"
         f"• <b>👥 Пригласить</b> — за 1 друга на выбор +{REF_REWARD_STARS} ⭐, +{REF_REWARD_IMG} фото или +{REF_REWARD_VOICE} смена голоса.\n"
         f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).\n"
-        "• <b>🎮 Мини-игры</b> — 4 игры со ставками 10–200 ⭐.",
+        "• <b>🎮 Мини-игры</b> — интерактивные Мины 4×4, Монетка, Кубик и Слоты со ставками 10–200 ⭐.",
         reply_markup=back_to_main_kb(message.from_user.id),
         parse_mode="HTML",
     )
@@ -1121,7 +1180,8 @@ async def cb_help(call: types.CallbackQuery):
         f"• <b>🎨 Создать фото</b> — {FREE_IMG_PER_DAY} бесплатно/день, далее <b>{IMG_PRICE_STARS} ⭐</b>.\n"
         f"• <b>🎙 Смена голоса</b> — голосовое, текст или файл в 4 голоса ({FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b>).\n"
         f"• <b>👥 Пригласить</b> — за 1 друга на выбор +{REF_REWARD_STARS} ⭐, +{REF_REWARD_IMG} фото или +{REF_REWARD_VOICE} смена голоса.\n"
-        f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).",
+        f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).\n"
+        "• <b>🎮 Мини-игры</b> — интерактивные Мины 4×4, Монетка, Кубик и Слоты.",
         reply_markup=back_to_main_kb(call.from_user.id),
         parse_mode="HTML",
     )
@@ -1203,14 +1263,15 @@ async def cb_admin_withdraw_action(call: types.CallbackQuery):
             pass
 
 
-# --- ИГРЫ ---
+# --- ИНТЕРАКТИВНЫЕ МИНИ-ИГРЫ ---
 @dp.callback_query(F.data == "games_menu")
 async def cb_games(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     stars = get_stars(call.from_user.id)
     bet = user_bets.get(call.from_user.id, 10)
     await call.message.edit_text(
-        f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>",
+        f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>\n\n"
+        f"Выбери ставку и запускай игру:",
         reply_markup=games_menu(call.from_user.id),
         parse_mode="HTML",
     )
@@ -1232,85 +1293,369 @@ def check_balance(user_id: int) -> tuple:
     return (stars >= bet), bet, stars
 
 
-@dp.callback_query(F.data == "play_coin")
-async def play_coin(call: types.CallbackQuery):
-    ok, bet, _ = check_balance(call.from_user.id)
-    if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
-    update_stars(call.from_user.id, -bet)
-    if random.random() < 0.5:
-        win = int(bet * 1.85)
-        bal = update_stars(call.from_user.id, win)
-        record_game_stats(call.from_user.id, win)
-        text = f"🪙 Выпал <b>Орёл</b>! Выигрыш <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+# 1) МИНЫ (Интерактивное поле 4x4, 3 мины)
+def render_mines_board(session: dict, reveal_all: bool = False, hit_idx: int = -1) -> InlineKeyboardMarkup:
+    rows = []
+    mines = session["mines"]
+    opened = session["opened"]
+    for r in range(4):
+        row_btns = []
+        for c in range(4):
+            idx = r * 4 + c
+            if idx in opened:
+                row_btns.append(InlineKeyboardButton(text="💎", callback_data="mine_noop"))
+            elif reveal_all:
+                if idx == hit_idx:
+                    row_btns.append(InlineKeyboardButton(text="💥", callback_data="mine_noop"))
+                elif idx in mines:
+                    row_btns.append(InlineKeyboardButton(text="💣", callback_data="mine_noop"))
+                else:
+                    row_btns.append(InlineKeyboardButton(text="▫️", callback_data="mine_noop"))
+            else:
+                row_btns.append(InlineKeyboardButton(text="⬜", callback_data=f"mine_open_{idx}"))
+        rows.append(row_btns)
+
+    bet = session["bet"]
+    safe_cnt = len(opened)
+    if not reveal_all:
+        if safe_cnt > 0:
+            mult = MINES_MULTS[min(safe_cnt - 1, len(MINES_MULTS) - 1)]
+            win_now = int(bet * mult)
+            rows.append([InlineKeyboardButton(text=f"💰 Забрать {win_now} ⭐ (x{mult:.2f})", callback_data="mine_cashout")])
+        else:
+            rows.append([InlineKeyboardButton(text="👆 Нажми на любую клетку поля", callback_data="mine_noop")])
     else:
-        bal = get_stars(call.from_user.id)
-        record_game_stats(call.from_user.id, 0)
-        text = f"🪙 Выпала <b>Решка</b>. Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
+        rows.append([
+            InlineKeyboardButton(text=f"🔄 Новое поле ({bet} ⭐)", callback_data="play_mines"),
+            InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu"),
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@dp.callback_query(F.data == "play_dice")
-async def play_dice(call: types.CallbackQuery):
-    ok, bet, _ = check_balance(call.from_user.id)
-    if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
-    update_stars(call.from_user.id, -bet)
-    dice_msg = await call.message.answer_dice(emoji="🎲")
-    await asyncio.sleep(3)
-    val = dice_msg.dice.value
-    if val >= 4:
-        win = int(bet * 1.85)
-        bal = update_stars(call.from_user.id, win)
-        record_game_stats(call.from_user.id, win)
-        text = f"🎲 Выпало <b>{val}</b>! Победа <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
-    else:
-        bal = get_stars(call.from_user.id)
-        record_game_stats(call.from_user.id, 0)
-        text = f"🎲 Выпало <b>{val}</b> (нужно 4–6). Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
-    await call.message.answer(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
+@dp.callback_query(F.data == "mine_noop")
+async def cb_mine_noop(call: types.CallbackQuery):
+    await call.answer()
 
 
 @dp.callback_query(F.data == "play_mines")
 async def play_mines(call: types.CallbackQuery):
-    ok, bet, _ = check_balance(call.from_user.id)
+    user_id = call.from_user.id
+    ok, bet, _ = check_balance(user_id)
     if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
-    update_stars(call.from_user.id, -bet)
-    if random.randint(1, 5) <= 3:
-        win = int(bet * 1.5)
-        bal = update_stars(call.from_user.id, win)
-        record_game_stats(call.from_user.id, win)
-        text = f"💎 Чистая клетка! Забрал <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
+
+    update_stars(user_id, -bet)
+    mines = set(random.sample(range(16), 3))
+    session = {"bet": bet, "mines": mines, "opened": set(), "active": True}
+    mines_sessions[user_id] = session
+
+    await call.message.edit_text(
+        f"💣 <b>Мины 4×4</b> | Ставка: <b>{bet} ⭐</b>\n"
+        f"На поле спрятаны <b>3 мины</b> и <b>13 алмазов</b>.\n"
+        f"Открывай клетки по одной и забирай выигрыш в любой момент!",
+        reply_markup=render_mines_board(session),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data.startswith("mine_open_"))
+async def cb_mine_open(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    session = mines_sessions.get(user_id)
+    if not session or not session.get("active"):
+        return await call.answer("Эта игра уже завершена. Начни новую!", show_alert=True)
+
+    idx = int(call.data.split("_")[2])
+    if idx in session["opened"]:
+        return await call.answer()
+
+    bet = session["bet"]
+    if idx in session["mines"]:
+        session["active"] = False
+        bal = get_stars(user_id)
+        record_game_stats(user_id, 0)
+        return await call.message.edit_text(
+            f"💥 <b>БУМ! Ты попал на мину!</b>\n"
+            f"Проигрыш: <b>-{bet} ⭐</b> | Баланс: <b>{bal} ⭐</b>",
+            reply_markup=render_mines_board(session, reveal_all=True, hit_idx=idx),
+            parse_mode="HTML",
+        )
+
+    session["opened"].add(idx)
+    safe_cnt = len(session["opened"])
+    mult = MINES_MULTS[min(safe_cnt - 1, len(MINES_MULTS) - 1)]
+    win_now = int(bet * mult)
+
+    if safe_cnt >= 13:
+        session["active"] = False
+        bal = update_stars(user_id, win_now)
+        record_game_stats(user_id, win_now)
+        return await call.message.edit_text(
+            f"🏆 <b>ВСЕ АЛМАЗЫ ОТКРЫТЫ!</b>\n"
+            f"Выигрыш: <b>+{win_now} ⭐</b> (x{mult:.2f}) | Баланс: <b>{bal} ⭐</b>",
+            reply_markup=render_mines_board(session, reveal_all=True),
+            parse_mode="HTML",
+        )
+
+    next_mult = MINES_MULTS[min(safe_cnt, len(MINES_MULTS) - 1)]
+    await call.message.edit_text(
+        f"💎 <b>Чисто! Открыто алмазов: {safe_cnt}/13</b>\n"
+        f"Текущий множитель: <b>x{mult:.2f}</b> (сейчас: <b>{win_now} ⭐</b>)\n"
+        f"Следующая клетка: <b>x{next_mult:.2f}</b>",
+        reply_markup=render_mines_board(session),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "mine_cashout")
+async def cb_mine_cashout(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    session = mines_sessions.get(user_id)
+    if not session or not session.get("active") or not session["opened"]:
+        return await call.answer("Сначала открой хотя бы одну клетку!", show_alert=True)
+
+    session["active"] = False
+    bet = session["bet"]
+    safe_cnt = len(session["opened"])
+    mult = MINES_MULTS[min(safe_cnt - 1, len(MINES_MULTS) - 1)]
+    win_now = int(bet * mult)
+    bal = update_stars(user_id, win_now)
+    record_game_stats(user_id, win_now)
+
+    await call.message.edit_text(
+        f"💰 <b>Выигрыш забран!</b>\n"
+        f"Открыто алмазов: <b>{safe_cnt}</b> | Множитель: <b>x{mult:.2f}</b>\n"
+        f"Зачислено: <b>+{win_now} ⭐</b> | Баланс: <b>{bal} ⭐</b>",
+        reply_markup=render_mines_board(session, reveal_all=True),
+        parse_mode="HTML",
+    )
+
+
+# 2) МОНЕТКА (Выбор стороны + анимация броска)
+@dp.callback_query(F.data == "play_coin")
+async def play_coin_menu(call: types.CallbackQuery):
+    bet = user_bets.get(call.from_user.id, 10)
+    stars = get_stars(call.from_user.id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🦅 Орёл (x1.85)", callback_data="coin_pick_heads"),
+                InlineKeyboardButton(text="🪙 Решка (x1.85)", callback_data="coin_pick_tails"),
+            ],
+            [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
+        ]
+    )
+    await call.message.edit_text(
+        f"🪙 <b>Монетка (x1.85)</b>\n"
+        f"Ставка: <b>{bet} ⭐</b> | Баланс: <b>{stars} ⭐</b>\n\n"
+        f"Выбери сторону, на которую ставишь:",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data.startswith("coin_pick_"))
+async def cb_coin_flip(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    ok, bet, _ = check_balance(user_id)
+    if not ok:
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
+
+    pick = call.data.replace("coin_pick_", "")
+    pick_label = "🦅 Орёл" if pick == "heads" else "🪙 Решка"
+    update_stars(user_id, -bet)
+
+    await call.message.edit_text(
+        f"🪙 Ставка <b>{bet} ⭐</b> на <b>{pick_label}</b>\n\n💫 Подбрасываем монетку...",
+        parse_mode="HTML",
+    )
+    await asyncio.sleep(0.6)
+    await call.message.edit_text(
+        f"🪙 Ставка <b>{bet} ⭐</b> на <b>{pick_label}</b>\n\n🔄 Монетка крутится в воздухе...",
+        parse_mode="HTML",
+    )
+    await asyncio.sleep(0.6)
+
+    result = random.choice(["heads", "tails"])
+    res_label = "🦅 Орёл" if result == "heads" else "🪙 Решка"
+    if result == pick:
+        win = int(bet * 1.85)
+        bal = update_stars(user_id, win)
+        record_game_stats(user_id, win)
+        outcome = f"🎉 Выпало: <b>{res_label}</b>!\nПобеда: <b>+{win} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
     else:
-        bal = get_stars(call.from_user.id)
-        record_game_stats(call.from_user.id, 0)
-        text = f"💣 Бум! Попал на мину. Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
+        bal = get_stars(user_id)
+        record_game_stats(user_id, 0)
+        outcome = f"😔 Выпало: <b>{res_label}</b>.\nПроигрыш: <b>-{bet} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"🦅 Орёл ({bet} ⭐)", callback_data="coin_pick_heads"),
+                InlineKeyboardButton(text=f"🪙 Решка ({bet} ⭐)", callback_data="coin_pick_tails"),
+            ],
+            [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
+        ]
+    )
+    await call.message.edit_text(
+        f"🪙 <b>Результат броска</b> (твой выбор: {pick_label})\n\n{outcome}",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
+# 3) КУБИК (Выбор диапазона или точного числа + 3D анимация Telegram)
+def dice_choice_kb(bet: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⬆️ Больше 4–6 (x1.85)", callback_data="dice_pick_high"),
+                InlineKeyboardButton(text="⬇️ Меньше 1–3 (x1.85)", callback_data="dice_pick_low"),
+            ],
+            [
+                InlineKeyboardButton(text="1️⃣ x4.5", callback_data="dice_pick_1"),
+                InlineKeyboardButton(text="2️⃣ x4.5", callback_data="dice_pick_2"),
+                InlineKeyboardButton(text="3️⃣ x4.5", callback_data="dice_pick_3"),
+            ],
+            [
+                InlineKeyboardButton(text="4️⃣ x4.5", callback_data="dice_pick_4"),
+                InlineKeyboardButton(text="5️⃣ x4.5", callback_data="dice_pick_5"),
+                InlineKeyboardButton(text="6️⃣ x4.5", callback_data="dice_pick_6"),
+            ],
+            [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
+        ]
+    )
+
+
+@dp.callback_query(F.data == "play_dice")
+async def play_dice_menu(call: types.CallbackQuery):
+    bet = user_bets.get(call.from_user.id, 10)
+    stars = get_stars(call.from_user.id)
+    await call.message.edit_text(
+        f"🎲 <b>Кубик</b> | Ставка: <b>{bet} ⭐</b> | Баланс: <b>{stars} ⭐</b>\n\n"
+        f"Выбери исход перед броском:\n"
+        f"• <b>4–6</b> или <b>1–3</b> → <b>x1.85</b>\n"
+        f"• <b>Точное число (1–6)</b> → <b>x4.50</b>",
+        reply_markup=dice_choice_kb(bet),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data.startswith("dice_pick_"))
+async def cb_dice_roll(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    ok, bet, _ = check_balance(user_id)
+    if not ok:
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
+
+    pick = call.data.replace("dice_pick_", "")
+    update_stars(user_id, -bet)
+    await call.answer("Бросаем кубик...")
+
+    dice_msg = await call.message.answer_dice(emoji="🎲")
+    await asyncio.sleep(3.0)
+    val = dice_msg.dice.value
+
+    if pick == "high":
+        pick_label = "Больше (4–6)"
+        won = val >= 4
+        mult = 1.85
+    elif pick == "low":
+        pick_label = "Меньше (1–3)"
+        won = val <= 3
+        mult = 1.85
+    else:
+        target = int(pick)
+        pick_label = f"Точное число {target}"
+        won = val == target
+        mult = 4.5
+
+    if won:
+        win = int(bet * mult)
+        bal = update_stars(user_id, win)
+        record_game_stats(user_id, win)
+        text = (
+            f"🎲 Выпало: <b>{val}</b> (ставка: {pick_label})\n"
+            f"🎉 Победа: <b>+{win} ⭐</b> (x{mult}) | Баланс: <b>{bal} ⭐</b>"
+        )
+    else:
+        bal = get_stars(user_id)
+        record_game_stats(user_id, 0)
+        text = (
+            f"🎲 Выпало: <b>{val}</b> (ставка: {pick_label})\n"
+            f"😔 Проигрыш: <b>-{bet} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
+        )
+
+    await call.message.answer(text, reply_markup=dice_choice_kb(bet), parse_mode="HTML")
+
+
+# 4) СЛОТЫ (Рычаг + реальная анимация 3 барабанов Telegram 🎰)
 @dp.callback_query(F.data == "play_slots")
-async def play_slots(call: types.CallbackQuery):
-    ok, bet, _ = check_balance(call.from_user.id)
+async def play_slots_menu(call: types.CallbackQuery):
+    bet = user_bets.get(call.from_user.id, 10)
+    stars = get_stars(call.from_user.id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🕹 Дёрнуть рычаг ({bet} ⭐)", callback_data="slots_spin")],
+            [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
+        ]
+    )
+    await call.message.edit_text(
+        f"🎰 <b>Слот-машина</b> | Ставка: <b>{bet} ⭐</b> | Баланс: <b>{stars} ⭐</b>\n\n"
+        f"• <b>7️⃣ 7️⃣ 7️⃣</b> — Джекпот <b>x5</b>\n"
+        f"• <b>3 одинаковых символа</b> — <b>x3</b>\n"
+        f"• <b>2 одинаковых символа</b> — <b>x1.4</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "slots_spin")
+async def cb_slots_spin(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    ok, bet, _ = check_balance(user_id)
     if not ok:
-        return await call.answer("Недостаточно звёзд!", show_alert=True)
-    update_stars(call.from_user.id, -bet)
-    roll = random.random()
-    if roll < 0.088:
+        return await call.answer("Недостаточно звёзд для этой ставки!", show_alert=True)
+
+    update_stars(user_id, -bet)
+    await call.answer("Крутим барабаны...")
+
+    slot_msg = await call.message.answer_dice(emoji="🎰")
+    await asyncio.sleep(2.2)
+    val = slot_msg.dice.value
+
+    r1 = (val - 1) & 3
+    r2 = ((val - 1) >> 2) & 3
+    r3 = ((val - 1) >> 4) & 3
+    reels_str = f"{SLOT_SYMBOLS[r1]} | {SLOT_SYMBOLS[r2]} | {SLOT_SYMBOLS[r3]}"
+
+    if val == 64:
         win = bet * 5
-        bal = update_stars(call.from_user.id, win)
-        record_game_stats(call.from_user.id, win)
-        text = f"🎰 <b>7️⃣ 7️⃣ 7️⃣ ДЖЕКПОТ!</b> Выигрыш <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
-    elif roll < 0.388:
-        win = int(bet * 1.5)
-        bal = update_stars(call.from_user.id, win)
-        record_game_stats(call.from_user.id, win)
-        text = f"🎰 <b>🍒 🍒 🍋</b> Два совпадения! Выигрыш <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+        bal = update_stars(user_id, win)
+        record_game_stats(user_id, win)
+        text = f"🎰 [ {reels_str} ] — <b>ДЖЕКПОТ 777!</b>\nВыигрыш: <b>+{win} ⭐</b> (x5) | Баланс: <b>{bal} ⭐</b>"
+    elif r1 == r2 == r3:
+        win = bet * 3
+        bal = update_stars(user_id, win)
+        record_game_stats(user_id, win)
+        text = f"🎰 [ {reels_str} ] — <b>ТРИ В РЯД!</b>\nВыигрыш: <b>+{win} ⭐</b> (x3) | Баланс: <b>{bal} ⭐</b>"
+    elif r1 == r2 or r2 == r3 or r1 == r3:
+        win = int(bet * 1.4)
+        bal = update_stars(user_id, win)
+        record_game_stats(user_id, win)
+        text = f"🎰 [ {reels_str} ] — <b>ДВА СОВПАДЕНИЯ!</b>\nВыигрыш: <b>+{win} ⭐</b> (x1.4) | Баланс: <b>{bal} ⭐</b>"
     else:
-        bal = get_stars(call.from_user.id)
-        record_game_stats(call.from_user.id, 0)
-        text = f"🎰 <b>🍋 🍇 🔔</b> Мимо. Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
+        bal = get_stars(user_id)
+        record_game_stats(user_id, 0)
+        text = f"🎰 [ {reels_str} ] — мимо.\nПроигрыш: <b>-{bet} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🕹 Крутить ещё ({bet} ⭐)", callback_data="slots_spin")],
+            [InlineKeyboardButton(text="⬅️ К играм", callback_data="games_menu")],
+        ]
+    )
+    await call.message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 # --- ПОПОЛНЕНИЕ TELEGRAM STARS ---
@@ -1457,7 +1802,7 @@ async def cb_apply_voice_effect(call: types.CallbackQuery):
             raw_audio = await synthesize_text_to_mp3(task["text"], lang_code=lang)
             in_ext = ".mp3"
 
-        result_bytes = await process_voice_effect(raw_audio, effect_key, in_ext=in_ext)
+        result_bytes, is_voice_ogg = await process_voice_effect(raw_audio, effect_key, in_ext=in_ext)
 
         if mode == "daily":
             increment_daily_usage(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
@@ -1471,15 +1816,27 @@ async def cb_apply_voice_effect(call: types.CallbackQuery):
             status_line = f"Списано: <b>{VOICE_PRICE_STARS} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
 
         effect_name = VOICE_EFFECTS[effect_key][0]
+        caption = f"✨ Готово! Эффект: <b>{effect_name}</b>\n{status_line}"
         await wait_msg.delete()
-        await call.message.answer_voice(
-            BufferedInputFile(result_bytes, filename="changed_voice.ogg"),
-            caption=f"✨ Готово! Эффект: <b>{effect_name}</b>\n{status_line}",
-            reply_markup=voice_choice_kb(user_id),
+        if is_voice_ogg:
+            await call.message.answer_voice(
+                BufferedInputFile(result_bytes, filename="changed_voice.ogg"),
+                caption=caption,
+                reply_markup=voice_choice_kb(user_id),
+                parse_mode="HTML",
+            )
+        else:
+            await call.message.answer_audio(
+                BufferedInputFile(result_bytes, filename="changed_voice.mp3"),
+                caption=caption,
+                reply_markup=voice_choice_kb(user_id),
+                parse_mode="HTML",
+            )
+    except FileNotFoundError:
+        await wait_msg.edit_text(
+            "⚠️ Не найден <code>ffmpeg</code>. Проверь, что в <code>requirements.txt</code> есть <code>imageio-ffmpeg</code> и нажми обновление на Bothost.",
             parse_mode="HTML",
         )
-    except FileNotFoundError:
-        await wait_msg.edit_text("⚠️ На сервере не установлен <code>ffmpeg</code>, смена голоса временно недоступна.", parse_mode="HTML")
     except Exception as e:
         await wait_msg.edit_text(f"Ошибка при смене голоса (звёзды не списаны): {html.escape(str(e))}", parse_mode="HTML")
 
