@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import html
 import io
 import json
 import logging
@@ -46,14 +47,14 @@ DB_PATH = os.path.join(DATA_DIR, "bot.db")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 ai_client = AsyncOpenAI(api_key=AI_API_KEY, base_url=AI_BASE_URL) if AI_API_KEY else None
+BOT_USERNAME_CACHE = ""
 
 # Состояния пользователей в памяти
 ai_mode_users = set()
 img_mode_users = set()
 voice_mode_users = set()
-wallet_input_users = set()
 withdraw_input_users = set()
-pending_voice_files = {}   # user_id: file_id последнего голосового/аудио
+pending_voice_tasks = {}   # user_id: {"type": "audio"|"text", "file_id": ..., "text": ...}
 user_bets = {}             # user_id: текущая ставка
 chat_histories = {}        # user_id: история диалога с ИИ
 
@@ -63,14 +64,26 @@ IMG_PRICE_STARS = 10
 FREE_VOICE_PER_DAY = 2
 VOICE_PRICE_STARS = 5
 MIN_WITHDRAW_STARS = 200
+REF_REWARD_STARS = 10
+REF_REWARD_IMG = 2
+REF_REWARD_VOICE = 1
+
 BET_OPTIONS = [10, 15, 20, 25, 36, 50, 100, 200]
 TOPUP_OPTIONS = [15, 25, 36, 50, 100, 150, 200]
+AUDIO_EXTS = (".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".flac")
 
 LANG_NAMES = {
     "ru": "🇷🇺 Русский",
     "en_us": "🇺🇸 English (US)",
     "en_uk": "🇬🇧 English (UK)",
     "zh": "🇨🇳 中文",
+}
+
+LANG_TTS_CODES = {
+    "ru": "ru",
+    "en_us": "en",
+    "en_uk": "en",
+    "zh": "zh-CN",
 }
 
 LANG_AI_INSTRUCTIONS = {
@@ -82,80 +95,84 @@ LANG_AI_INSTRUCTIONS = {
 
 TEXTS = {
     "ru": {
-        "welcome": "👋 Привет, {name}!\n\nДобро пожаловать в **НейроКент** — нейросеть, решение задач по фото, работа с файлами, генерация фото, смена голоса, мини-игры и кошелёк.\n\n💰 Баланс: **{stars} ⭐**\nВыбирай раздел:",
-        "main_menu": "🏠 **Главное меню**\n💰 Баланс: **{stars} ⭐**\n\nВыбирай раздел:",
+        "welcome": "👋 Привет, {name}!\n\nДобро пожаловать в <b>НейроКент</b> — нейросеть, решение задач по фото, работа с файлами, генерация фото, смена голоса, мини-игры и звёзды.\n\n💰 Баланс: <b>{stars} ⭐</b>\nВыбирай раздел:",
+        "main_menu": "🏠 <b>Главное меню</b>\n💰 Баланс: <b>{stars} ⭐</b>\n\nВыбирай раздел:",
         "btn_ai": "🤖 Нейросеть",
         "btn_img": "🎨 Создать фото",
         "btn_voice": "🎙 Смена голоса",
         "btn_games": "🎮 Мини-игры",
-        "btn_wallet": "💳 Кошелёк / Вывод",
+        "btn_wallet": "⭐ Кошелёк / Вывод",
+        "btn_ref": "👥 Пригласить",
         "btn_profile": "👤 Профиль ({stars} ⭐)",
-        "btn_topup": "⭐ Пополнить",
         "btn_settings": "⚙️ Настройки",
         "btn_help": "ℹ️ Помощь",
         "btn_back": "⬅️ В главное меню",
-        "ai_prompt": "🤖 **Режим нейросети включён.**\n\n• Пиши любой вопрос текстом\n• **Скидывай фото задания** с подписью (например: *«кратко и со смыслом»* или *«развёрнуто»*)\n• **Отправляй файлы** (`.docx`, `.xlsx`, `.txt`) с подписью, что с ними сделать\n• Проси создать Word или Excel",
-        "img_prompt": "🎨 **Генерация фотографий**\n\nНапиши, что нужно нарисовать.\n• Бесплатно сегодня: **{free}/{total}**\n• Сверх лимита: **{price} ⭐**\n• Баланс: **{stars} ⭐**",
-        "voice_prompt": "🎙 **Изменение голоса**\n\nОтправь голосовое сообщение или аудиофайл, а затем выбери один из 4 голосов.\n• Бесплатно сегодня: **{free}/{total}**\n• Сверх лимита: **{price} ⭐**\n• Баланс: **{stars} ⭐**",
-        "settings_title": "⚙️ **Настройки**\n\nТекущий язык: **{lang}**\nВыбери новый язык интерфейса и нейросети:",
-        "lang_saved": "✅ Язык сохранён: **{lang}**",
+        "btn_topup": "⭐ Пополнить звёзды",
+        "ai_prompt": "🤖 <b>Режим нейросети включён.</b>\n\n• Пиши любой вопрос текстом\n• <b>Скидывай фото задания</b> с подписью (например: <i>«кратко и со смыслом»</i> или <i>«развёрнуто»</i>)\n• <b>Отправляй файлы</b> (<code>.docx</code>, <code>.xlsx</code>, <code>.txt</code>) с подписью, что с ними сделать\n• Проси создать Word или Excel",
+        "img_prompt": "🎨 <b>Генерация фотографий</b>\n\nНапиши, что нужно нарисовать.\n• Бесплатно сегодня: <b>{free}/{total}</b>\n• Бонусных за друзей: <b>{bonus}</b>\n• Сверх лимита: <b>{price} ⭐</b>\n• Баланс: <b>{stars} ⭐</b>",
+        "voice_prompt": "🎙 <b>Изменение голоса</b>\n\nОтправь <b>голосовое сообщение</b>, <b>текст</b> или <b>файл</b> (аудио / <code>.txt</code> / <code>.docx</code>), а затем выбери один из 4 голосов.\n• Бесплатно сегодня: <b>{free}/{total}</b>\n• Бонусных за друзей: <b>{bonus}</b>\n• Сверх лимита: <b>{price} ⭐</b>\n• Баланс: <b>{stars} ⭐</b>",
+        "settings_title": "⚙️ <b>Настройки</b>\n\nТекущий язык: <b>{lang}</b>\nВыбери новый язык интерфейса и нейросети:",
+        "lang_saved": "✅ Язык сохранён: <b>{lang}</b>",
     },
     "en_us": {
-        "welcome": "👋 Hey, {name}!\n\nWelcome to **NeuroKent** — AI chat, photo problem solver, file assistant, image generator, voice changer, mini-games & wallet.\n\n💰 Balance: **{stars} ⭐**\nChoose a section:",
-        "main_menu": "🏠 **Main Menu**\n💰 Balance: **{stars} ⭐**\n\nChoose a section:",
+        "welcome": "👋 Hey, {name}!\n\nWelcome to <b>NeuroKent</b> — AI chat, photo problem solver, file assistant, image generator, voice changer, mini-games & Stars.\n\n💰 Balance: <b>{stars} ⭐</b>\nChoose a section:",
+        "main_menu": "🏠 <b>Main Menu</b>\n💰 Balance: <b>{stars} ⭐</b>\n\nChoose a section:",
         "btn_ai": "🤖 AI Chat",
         "btn_img": "🎨 Create Image",
         "btn_voice": "🎙 Voice Changer",
         "btn_games": "🎮 Mini-Games",
-        "btn_wallet": "💳 Wallet / Withdraw",
+        "btn_wallet": "⭐ Wallet / Withdraw",
+        "btn_ref": "👥 Invite Friends",
         "btn_profile": "👤 Profile ({stars} ⭐)",
-        "btn_topup": "⭐ Top Up",
         "btn_settings": "⚙️ Settings",
         "btn_help": "ℹ️ Help",
         "btn_back": "⬅️ Main Menu",
-        "ai_prompt": "🤖 **AI Mode is ON.**\n\n• Ask any question\n• **Send a photo of a task** with a caption (e.g., *\"briefly\"* or *\"step-by-step\"*)\n• **Send files** (`.docx`, `.xlsx`, `.txt`) with instructions\n• Ask to generate Word or Excel files",
-        "img_prompt": "🎨 **AI Image Generator**\n\nDescribe what you want to generate.\n• Free left today: **{free}/{total}**\n• After limit: **{price} ⭐**\n• Balance: **{stars} ⭐**",
-        "voice_prompt": "🎙 **Voice Changer**\n\nSend a voice message or audio file, then pick one of 4 voices.\n• Free left today: **{free}/{total}**\n• After limit: **{price} ⭐**\n• Balance: **{stars} ⭐**",
-        "settings_title": "⚙️ **Settings**\n\nCurrent language: **{lang}**\nSelect your preferred language:",
-        "lang_saved": "✅ Language updated: **{lang}**",
+        "btn_topup": "⭐ Top Up Stars",
+        "ai_prompt": "🤖 <b>AI Mode is ON.</b>\n\n• Ask any question\n• <b>Send a photo of a task</b> with a caption (e.g., <i>\"briefly\"</i> or <i>\"step-by-step\"</i>)\n• <b>Send files</b> (<code>.docx</code>, <code>.xlsx</code>, <code>.txt</code>) with instructions\n• Ask to generate Word or Excel files",
+        "img_prompt": "🎨 <b>AI Image Generator</b>\n\nDescribe what you want to generate.\n• Free left today: <b>{free}/{total}</b>\n• Referral bonus: <b>{bonus}</b>\n• After limit: <b>{price} ⭐</b>\n• Balance: <b>{stars} ⭐</b>",
+        "voice_prompt": "🎙 <b>Voice Changer</b>\n\nSend a <b>voice note</b>, <b>text message</b>, or <b>file</b> (audio / <code>.txt</code> / <code>.docx</code>), then pick one of 4 voices.\n• Free left today: <b>{free}/{total}</b>\n• Referral bonus: <b>{bonus}</b>\n• After limit: <b>{price} ⭐</b>\n• Balance: <b>{stars} ⭐</b>",
+        "settings_title": "⚙️ <b>Settings</b>\n\nCurrent language: <b>{lang}</b>\nSelect your preferred language:",
+        "lang_saved": "✅ Language updated: <b>{lang}</b>",
     },
     "en_uk": {
-        "welcome": "👋 Hello, {name}!\n\nWelcome to **NeuroKent** — AI assistant, photo task solver, document helper, image generator, voice changer, mini-games & wallet.\n\n💰 Balance: **{stars} ⭐**\nChoose a section:",
-        "main_menu": "🏠 **Main Menu**\n💰 Balance: **{stars} ⭐**\n\nChoose a section:",
+        "welcome": "👋 Hello, {name}!\n\nWelcome to <b>NeuroKent</b> — AI assistant, photo task solver, document helper, image generator, voice changer, mini-games & Stars.\n\n💰 Balance: <b>{stars} ⭐</b>\nChoose a section:",
+        "main_menu": "🏠 <b>Main Menu</b>\n💰 Balance: <b>{stars} ⭐</b>\n\nChoose a section:",
         "btn_ai": "🤖 AI Chat",
         "btn_img": "🎨 Create Image",
         "btn_voice": "🎙 Voice Changer",
         "btn_games": "🎮 Mini-Games",
-        "btn_wallet": "💳 Wallet / Withdraw",
+        "btn_wallet": "⭐ Wallet / Withdraw",
+        "btn_ref": "👥 Invite Friends",
         "btn_profile": "👤 Profile ({stars} ⭐)",
-        "btn_topup": "⭐ Top Up",
         "btn_settings": "⚙️ Settings",
         "btn_help": "ℹ️ Help",
         "btn_back": "⬅️ Main Menu",
-        "ai_prompt": "🤖 **AI Mode is active.**\n\n• Ask any question\n• **Send a photo of a task** with a caption (e.g., *\"concisely\"* or *\"in detail\"*)\n• **Send files** (`.docx`, `.xlsx`, `.txt`) with instructions\n• Request Word or Excel documents",
-        "img_prompt": "🎨 **AI Image Generator**\n\nDescribe what you would like to create.\n• Free left today: **{free}/{total}**\n• Beyond limit: **{price} ⭐**\n• Balance: **{stars} ⭐**",
-        "voice_prompt": "🎙 **Voice Changer**\n\nSend a voice note or audio file, then choose one of 4 voices.\n• Free left today: **{free}/{total}**\n• Beyond limit: **{price} ⭐**\n• Balance: **{stars} ⭐**",
-        "settings_title": "⚙️ **Settings**\n\nCurrent language: **{lang}**\nSelect your preferred language:",
-        "lang_saved": "✅ Language updated: **{lang}**",
+        "btn_topup": "⭐ Top Up Stars",
+        "ai_prompt": "🤖 <b>AI Mode is active.</b>\n\n• Ask any question\n• <b>Send a photo of a task</b> with a caption (e.g., <i>\"concisely\"</i> or <i>\"in detail\"</i>)\n• <b>Send files</b> (<code>.docx</code>, <code>.xlsx</code>, <code>.txt</code>) with instructions\n• Request Word or Excel documents",
+        "img_prompt": "🎨 <b>AI Image Generator</b>\n\nDescribe what you would like to create.\n• Free left today: <b>{free}/{total}</b>\n• Referral bonus: <b>{bonus}</b>\n• Beyond limit: <b>{price} ⭐</b>\n• Balance: <b>{stars} ⭐</b>",
+        "voice_prompt": "🎙 <b>Voice Changer</b>\n\nSend a <b>voice note</b>, <b>text message</b>, or <b>file</b> (audio / <code>.txt</code> / <code>.docx</code>), then choose one of 4 voices.\n• Free left today: <b>{free}/{total}</b>\n• Referral bonus: <b>{bonus}</b>\n• Beyond limit: <b>{price} ⭐</b>\n• Balance: <b>{stars} ⭐</b>",
+        "settings_title": "⚙️ <b>Settings</b>\n\nCurrent language: <b>{lang}</b>\nSelect your preferred language:",
+        "lang_saved": "✅ Language updated: <b>{lang}</b>",
     },
     "zh": {
-        "welcome": "👋 你好，{name}！\n\n欢迎使用 **NeuroKent** — AI 聊天、拍照解题、文件处理、AI 生图、变声器、小游戏和钱包。\n\n💰 余额：**{stars} ⭐**\n请选择功能：",
-        "main_menu": "🏠 **主菜单**\n💰 余额：**{stars} ⭐**\n\n请选择功能：",
+        "welcome": "👋 你好，{name}！\n\n欢迎使用 <b>NeuroKent</b> — AI 聊天、拍照解题、文件处理、AI 生图、变声器、小游戏和星星。\n\n💰 余额：<b>{stars} ⭐</b>\n请选择功能：",
+        "main_menu": "🏠 <b>主菜单</b>\n💰 余额：<b>{stars} ⭐</b>\n\n请选择功能：",
         "btn_ai": "🤖 AI 助手",
         "btn_img": "🎨 生成图片",
         "btn_voice": "🎙 声音变换",
         "btn_games": "🎮 小游戏",
-        "btn_wallet": "💳 钱包 / 提现",
+        "btn_wallet": "⭐ 钱包 / 提现",
+        "btn_ref": "👥 邀请好友",
         "btn_profile": "👤 个人资料 ({stars} ⭐)",
-        "btn_topup": "⭐ 充值",
         "btn_settings": "⚙️ 设置",
         "btn_help": "ℹ️ 帮助",
         "btn_back": "⬅️ 返回主菜单",
-        "ai_prompt": "🤖 **AI 模式已开启**\n\n• 发送任何文字问题\n• **发送题目照片**并附说明（如“简短解答”或“详细步骤”）\n• **发送文件**（`.docx`、`.xlsx`、`.txt`）并说明要求\n• 支持生成 Word 或 Excel 文件",
-        "img_prompt": "🎨 **AI 图片生成**\n\n请输入你想画的内容。\n• 今日免费剩余：**{free}/{total}**\n• 超出后：**{price} ⭐** / 张\n• 当前余额：**{stars} ⭐**",
-        "voice_prompt": "🎙 **声音变换**\n\n发送语音消息或音频文件，然后选择 4 种声音之一。\n• 今日免费剩余：**{free}/{total}**\n• 超出后：**{price} ⭐** / 次\n• 当前余额：**{stars} ⭐**",
-        "settings_title": "⚙️ **设置**\n\n当前语言：**{lang}**\n请选择语言：",
-        "lang_saved": "✅ 语言已切换为：**{lang}**",
+        "btn_topup": "⭐ 充值星星",
+        "ai_prompt": "🤖 <b>AI 模式已开启</b>\n\n• 发送任何文字问题\n• <b>发送题目照片</b>并附说明（如“简短解答”或“详细步骤”）\n• <b>发送文件</b>（<code>.docx</code>、<code>.xlsx</code>、<code>.txt</code>）并说明要求\n• 支持生成 Word 或 Excel 文件",
+        "img_prompt": "🎨 <b>AI 图片生成</b>\n\n请输入你想画的内容。\n• 今日免费剩余：<b>{free}/{total}</b>\n• 邀请奖励剩余：<b>{bonus}</b>\n• 超出后：<b>{price} ⭐</b> / 张\n• 当前余额：<b>{stars} ⭐</b>",
+        "voice_prompt": "🎙 <b>声音变换</b>\n\n发送<b>语音消息</b>、<b>文字</b>或<b>文件</b>（音频 / <code>.txt</code> / <code>.docx</code>），然后选择 4 种声音之一。\n• 今日免费剩余：<b>{free}/{total}</b>\n• 邀请奖励剩余：<b>{bonus}</b>\n• 超出后：<b>{price} ⭐</b> / 次\n• 当前余额：<b>{stars} ⭐</b>",
+        "settings_title": "⚙️ <b>设置</b>\n\n当前语言：<b>{lang}</b>\n请选择语言：",
+        "lang_saved": "✅ 语言已切换为：<b>{lang}</b>",
     },
 }
 
@@ -219,7 +236,14 @@ CREATE TABLE IF NOT EXISTS users (
     voice_date TEXT DEFAULT '',
     voice_count INTEGER DEFAULT 0,
     lang TEXT DEFAULT '',
-    wallet TEXT DEFAULT ''
+    referred_by INTEGER DEFAULT 0,
+    ref_count INTEGER DEFAULT 0,
+    ref_unclaimed INTEGER DEFAULT 0,
+    ref_stars_earned INTEGER DEFAULT 0,
+    ref_img_earned INTEGER DEFAULT 0,
+    ref_voice_earned INTEGER DEFAULT 0,
+    bonus_img INTEGER DEFAULT 0,
+    bonus_voice INTEGER DEFAULT 0
 )
 """)
 cur.execute("""
@@ -228,7 +252,6 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     user_id INTEGER,
     username TEXT,
     amount INTEGER,
-    wallet TEXT,
     status TEXT DEFAULT 'pending',
     created_at TEXT
 )
@@ -248,7 +271,14 @@ migrations = {
     "voice_date": "TEXT DEFAULT ''",
     "voice_count": "INTEGER DEFAULT 0",
     "lang": "TEXT DEFAULT ''",
-    "wallet": "TEXT DEFAULT ''",
+    "referred_by": "INTEGER DEFAULT 0",
+    "ref_count": "INTEGER DEFAULT 0",
+    "ref_unclaimed": "INTEGER DEFAULT 0",
+    "ref_stars_earned": "INTEGER DEFAULT 0",
+    "ref_img_earned": "INTEGER DEFAULT 0",
+    "ref_voice_earned": "INTEGER DEFAULT 0",
+    "bonus_img": "INTEGER DEFAULT 0",
+    "bonus_voice": "INTEGER DEFAULT 0",
 }
 for col_name, col_def in migrations.items():
     if col_name not in existing_cols:
@@ -256,23 +286,52 @@ for col_name, col_def in migrations.items():
 conn.commit()
 
 
-def ensure_user(user: types.User) -> None:
+def ensure_user(user: types.User, referred_by: int = 0) -> bool:
+    """Возвращает True, если пользователь зарегистрировался впервые."""
     cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,))
     if cur.fetchone() is None:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        valid_ref = referred_by if (referred_by and referred_by != user.id) else 0
+        if valid_ref:
+            cur.execute("SELECT user_id FROM users WHERE user_id = ?", (valid_ref,))
+            if cur.fetchone() is None:
+                valid_ref = 0
         cur.execute(
             """
-            INSERT INTO users (user_id, username, first_name, stars, games_played, total_won, created_at)
-            VALUES (?, ?, ?, ?, 0, 0, ?)
+            INSERT INTO users (user_id, username, first_name, stars, games_played, total_won, created_at, referred_by)
+            VALUES (?, ?, ?, ?, 0, 0, ?, ?)
             """,
-            (user.id, user.username or "", user.first_name or "", START_BONUS, now_str),
+            (user.id, user.username or "", user.first_name or "", START_BONUS, now_str, valid_ref),
         )
-    else:
-        cur.execute(
-            "UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
-            (user.username or "", user.first_name or "", user.id),
-        )
+        if valid_ref:
+            cur.execute(
+                """
+                UPDATE users
+                SET ref_count = COALESCE(ref_count, 0) + 1,
+                    ref_unclaimed = COALESCE(ref_unclaimed, 0) + 1
+                WHERE user_id = ?
+                """,
+                (valid_ref,),
+            )
+        conn.commit()
+        return True
+    cur.execute(
+        "UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
+        (user.username or "", user.first_name or "", user.id),
+    )
     conn.commit()
+    return False
+
+
+def get_user_display(user_id: int) -> str:
+    cur.execute("SELECT COALESCE(username, ''), COALESCE(first_name, '') FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    if not row:
+        return f"id:{user_id}"
+    uname, fname = row
+    if uname:
+        return f"@{html.escape(uname)} (<code>{user_id}</code>)"
+    return f"{html.escape(fname or 'User')} (<code>{user_id}</code>)"
 
 
 def get_user_lang(user_id: int) -> str:
@@ -286,24 +345,10 @@ def set_user_lang(user_id: int, lang: str) -> None:
     conn.commit()
 
 
-def get_user_wallet(user_id: int) -> str:
-    cur.execute("SELECT COALESCE(wallet, '') FROM users WHERE user_id = ?", (user_id,))
-    row = cur.fetchone()
-    return row[0] if row else ""
-
-
-def set_user_wallet(user_id: int, wallet: str) -> None:
-    cur.execute("UPDATE users SET wallet = ? WHERE user_id = ?", (wallet, user_id))
-    conn.commit()
-
-
 def get_admin_chat_id():
     if ADMIN_ID_ENV.isdigit():
         return int(ADMIN_ID_ENV)
-    cur.execute(
-        "SELECT user_id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
-        (ADMIN_USERNAME,),
-    )
+    cur.execute("SELECT user_id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1", (ADMIN_USERNAME,))
     row = cur.fetchone()
     return row[0] if row else None
 
@@ -348,6 +393,52 @@ def get_user_stats(user_id: int) -> tuple:
     return (stars, row[0], row[1]) if row else (stars, 0, 0)
 
 
+def get_ref_stats(user_id: int) -> dict:
+    cur.execute(
+        """
+        SELECT COALESCE(ref_count, 0), COALESCE(ref_unclaimed, 0),
+               COALESCE(ref_stars_earned, 0), COALESCE(ref_img_earned, 0), COALESCE(ref_voice_earned, 0),
+               COALESCE(bonus_img, 0), COALESCE(bonus_voice, 0)
+        FROM users WHERE user_id = ?
+        """,
+        (user_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return {
+            "count": 0, "unclaimed": 0, "stars_earned": 0,
+            "img_earned": 0, "voice_earned": 0, "bonus_img": 0, "bonus_voice": 0,
+        }
+    return {
+        "count": row[0],
+        "unclaimed": row[1],
+        "stars_earned": row[2],
+        "img_earned": row[3],
+        "voice_earned": row[4],
+        "bonus_img": row[5],
+        "bonus_voice": row[6],
+    }
+
+
+def get_total_bot_referrals() -> int:
+    cur.execute("SELECT COALESCE(SUM(ref_count), 0) FROM users")
+    row = cur.fetchone()
+    return row[0] if row else 0
+
+
+def get_bonus_count(user_id: int, col: str) -> int:
+    cur.execute(f"SELECT COALESCE({col}, 0) FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    return row[0] if row else 0
+
+
+def update_bonus_count(user_id: int, col: str, delta: int) -> int:
+    new_val = max(0, get_bonus_count(user_id, col) + delta)
+    cur.execute(f"UPDATE users SET {col} = ? WHERE user_id = ?", (new_val, user_id))
+    conn.commit()
+    return new_val
+
+
 def get_daily_quota(user_id: int, date_col: str, count_col: str, limit: int) -> tuple:
     today = datetime.now().strftime("%Y-%m-%d")
     cur.execute(
@@ -377,8 +468,17 @@ def clear_user_modes(user_id: int) -> None:
     ai_mode_users.discard(user_id)
     img_mode_users.discard(user_id)
     voice_mode_users.discard(user_id)
-    wallet_input_users.discard(user_id)
     withdraw_input_users.discard(user_id)
+
+
+async def notify_admin(text: str, reply_markup: InlineKeyboardMarkup = None) -> None:
+    admin_id = get_admin_chat_id()
+    if not admin_id:
+        return
+    try:
+        await bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Не удалось отправить уведомление админу: {e}")
 
 
 # --- ГЕНЕРАЦИЯ WORD (.DOCX) И EXCEL (.XLSX) ---
@@ -444,7 +544,7 @@ def build_xlsx(data: dict) -> io.BytesIO:
 
 def extract_text_from_file(filename: str, raw_bytes: bytes) -> str:
     lower = filename.lower()
-    if lower.endswith(".txt") or lower.endswith(".csv") or lower.endswith(".py") or lower.endswith(".md"):
+    if lower.endswith((".txt", ".csv", ".py", ".md")):
         return raw_bytes.decode("utf-8", errors="ignore")[:12000]
     if lower.endswith(".docx"):
         doc = Document(io.BytesIO(raw_bytes))
@@ -466,7 +566,7 @@ def extract_text_from_file(filename: str, raw_bytes: bytes) -> str:
     return ""
 
 
-# --- ГЕНЕРАЦИЯ КАРТИНОК И СМЕНА ГОЛОСА ---
+# --- ГЕНЕРАЦИЯ КАРТИНОК, ОЗВУЧКА ТЕКСТА И СМЕНА ГОЛОСА ---
 async def translate_to_image_prompt(user_text: str) -> str:
     if not ai_client:
         return user_text
@@ -509,9 +609,42 @@ VOICE_EFFECTS = {
 }
 
 
-async def process_voice_effect(input_bytes: bytes, effect_key: str) -> bytes:
+def split_tts_chunks(text: str, max_len: int = 180) -> list:
+    clean = re.sub(r"\s+", " ", text).strip()[:1200]
+    chunks = []
+    while clean:
+        if len(clean) <= max_len:
+            chunks.append(clean)
+            break
+        cut = clean.rfind(" ", 0, max_len)
+        if cut <= 0:
+            cut = max_len
+        chunks.append(clean[:cut].strip())
+        clean = clean[cut:].strip()
+    return chunks
+
+
+async def synthesize_text_to_mp3(text: str, lang_code: str = "ru") -> bytes:
+    tl = LANG_TTS_CODES.get(lang_code, "ru")
+    chunks = split_tts_chunks(text)
+    if not chunks:
+        raise RuntimeError("Пустой текст для озвучки")
+    headers = {"User-Agent": "Mozilla/5.0"}
+    timeout = aiohttp.ClientTimeout(total=45)
+    audio_parts = []
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for chunk in chunks:
+            url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl={quote(tl)}&q={quote(chunk)}"
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Ошибка синтеза речи (HTTP {resp.status})")
+                audio_parts.append(await resp.read())
+    return b"".join(audio_parts)
+
+
+async def process_voice_effect(input_bytes: bytes, effect_key: str, in_ext: str = ".ogg") -> bytes:
     _, af_filter = VOICE_EFFECTS[effect_key]
-    with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as fin, tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as fout:
+    with tempfile.NamedTemporaryFile(suffix=in_ext, delete=False) as fin, tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as fout:
         in_path = fin.name
         out_path = fout.name
         fin.write(input_bytes)
@@ -565,10 +698,10 @@ def main_menu(user_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text=t(user_id, "btn_wallet"), callback_data="wallet_menu"),
-                InlineKeyboardButton(text=t(user_id, "btn_profile", stars=stars), callback_data="profile"),
+                InlineKeyboardButton(text=t(user_id, "btn_ref"), callback_data="ref_menu"),
             ],
             [
-                InlineKeyboardButton(text=t(user_id, "btn_topup"), callback_data="buy_stars"),
+                InlineKeyboardButton(text=t(user_id, "btn_profile", stars=stars), callback_data="profile"),
                 InlineKeyboardButton(text=t(user_id, "btn_settings"), callback_data="settings_menu"),
             ],
             [
@@ -641,11 +774,22 @@ def voice_choice_kb(user_id: int) -> InlineKeyboardMarkup:
 def wallet_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✏️ Привязать / изменить кошелёк", callback_data="wallet_set")],
-            [InlineKeyboardButton(text=f"💸 Вывести звёзды (от {MIN_WITHDRAW_STARS} ⭐)", callback_data="wallet_withdraw")],
+            [InlineKeyboardButton(text="⭐ Пополнить звёздами", callback_data="buy_stars")],
+            [InlineKeyboardButton(text=f"📤 Вывести звёзды (от {MIN_WITHDRAW_STARS} ⭐)", callback_data="wallet_withdraw")],
             [InlineKeyboardButton(text=t(user_id, "btn_back"), callback_data="back_main")],
         ]
     )
+
+
+def ref_reward_kb(user_id: int, include_back: bool = True) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"⭐ Забрать +{REF_REWARD_STARS} звёзд", callback_data="ref_claim_stars")],
+        [InlineKeyboardButton(text=f"🎨 Забрать +{REF_REWARD_IMG} генерации фото", callback_data="ref_claim_img")],
+        [InlineKeyboardButton(text=f"🎙 Забрать +{REF_REWARD_VOICE} смену голоса", callback_data="ref_claim_voice")],
+    ]
+    if include_back:
+        rows.append([InlineKeyboardButton(text=t(user_id, "btn_back"), callback_data="back_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def back_to_main_kb(user_id: int) -> InlineKeyboardMarkup:
@@ -654,11 +798,64 @@ def back_to_main_kb(user_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def build_ref_menu_text(user_id: int) -> tuple:
+    stats = get_ref_stats(user_id)
+    ref_link = f"https://t.me/{BOT_USERNAME_CACHE}?start=ref_{user_id}" if BOT_USERNAME_CACHE else f"/start ref_{user_id}"
+    text = (
+        f"👥 <b>Реферальная программа</b>\n\n"
+        f"Приглашай друзей по своей ссылке и за <b>каждого</b> приглашённого выбирай 1 из 3 наград:\n"
+        f"• <b>+{REF_REWARD_STARS} ⭐</b> на баланс\n"
+        f"• <b>+{REF_REWARD_IMG} бесплатные генерации фото</b>\n"
+        f"• <b>+{REF_REWARD_VOICE} бесплатная смена голоса</b>\n\n"
+        f"🔗 <b>Твоя ссылка:</b>\n<code>{ref_link}</code>\n\n"
+        f"📊 <b>Твоя статистика:</b>\n"
+        f"• Приглашено друзей: <b>{stats['count']}</b>\n"
+        f"• Доступно наград к выбору: <b>{stats['unclaimed']}</b>\n"
+        f"• Получено звёзд: <b>{stats['stars_earned']} ⭐</b>\n"
+        f"• Получено фото: <b>{stats['img_earned']}</b> (осталось бонусных: <b>{stats['bonus_img']}</b>)\n"
+        f"• Получено смен голоса: <b>{stats['voice_earned']}</b> (осталось бонусных: <b>{stats['bonus_voice']}</b>)"
+    )
+    if stats["unclaimed"] > 0:
+        kb = ref_reward_kb(user_id, include_back=True)
+    else:
+        kb = back_to_main_kb(user_id)
+    return text, kb
+
+
 # --- КОМАНДЫ ---
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
-    ensure_user(message.from_user)
+    parts = (message.text or "").split()
+    referred_by = 0
+    if len(parts) > 1 and parts[1].startswith("ref_"):
+        raw_id = parts[1].replace("ref_", "")
+        if raw_id.isdigit():
+            referred_by = int(raw_id)
+
+    is_new = ensure_user(message.from_user, referred_by=referred_by)
     clear_user_modes(message.from_user.id)
+
+    if is_new and referred_by and referred_by != message.from_user.id:
+        inviter_stats = get_ref_stats(referred_by)
+        if inviter_stats["count"] > 0:
+            try:
+                await bot.send_message(
+                    referred_by,
+                    f"🎉 По твоей ссылке пришёл новый пользователь: {get_user_display(message.from_user.id)}!\n"
+                    f"Всего приглашено: <b>{inviter_stats['count']}</b> | Доступно наград: <b>{inviter_stats['unclaimed']}</b>\n\n"
+                    f"Выбери награду за приглашённого:",
+                    reply_markup=ref_reward_kb(referred_by, include_back=True),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            await notify_admin(
+                f"👥 <b>Новое приглашение в боте!</b>\n\n"
+                f"🔹 Пригласил: {get_user_display(referred_by)}\n"
+                f"🔸 Пришёл: {get_user_display(message.from_user.id)}\n"
+                f"📊 У пригласившего всего друзей: <b>{inviter_stats['count']}</b>\n"
+                f"🌐 Всего приглашений по боту: <b>{get_total_bot_referrals()}</b>"
+            )
 
     if not get_user_lang(message.from_user.id):
         return await message.answer(
@@ -668,9 +865,9 @@ async def cmd_start(message: types.Message):
 
     stars = get_stars(message.from_user.id)
     await message.answer(
-        t(message.from_user.id, "welcome", name=message.from_user.first_name, stars=stars),
+        t(message.from_user.id, "welcome", name=html.escape(message.from_user.first_name or ""), stars=stars),
         reply_markup=main_menu(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -686,15 +883,15 @@ async def cb_set_lang(call: types.CallbackQuery):
 
     if is_init:
         await call.message.edit_text(
-            t(call.from_user.id, "welcome", name=call.from_user.first_name, stars=stars),
+            t(call.from_user.id, "welcome", name=html.escape(call.from_user.first_name or ""), stars=stars),
             reply_markup=main_menu(call.from_user.id),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     else:
         await call.message.edit_text(
             t(call.from_user.id, "lang_saved", lang=LANG_NAMES[lang_code]),
             reply_markup=main_menu(call.from_user.id),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
 
 
@@ -705,7 +902,7 @@ async def cb_settings(call: types.CallbackQuery):
     await call.message.edit_text(
         t(call.from_user.id, "settings_title", lang=LANG_NAMES.get(lang, "🇷🇺 Русский")),
         reply_markup=lang_select_kb(first_time=False),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -717,7 +914,7 @@ async def cmd_ai(message: types.Message):
     await message.answer(
         t(message.from_user.id, "ai_prompt"),
         reply_markup=ai_menu_kb(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -727,11 +924,12 @@ async def cmd_img(message: types.Message):
     clear_user_modes(message.from_user.id)
     img_mode_users.add(message.from_user.id)
     _, free_left = get_daily_quota(message.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
+    bonus = get_bonus_count(message.from_user.id, "bonus_img")
     stars = get_stars(message.from_user.id)
     await message.answer(
-        t(message.from_user.id, "img_prompt", free=free_left, total=FREE_IMG_PER_DAY, price=IMG_PRICE_STARS, stars=stars),
+        t(message.from_user.id, "img_prompt", free=free_left, total=FREE_IMG_PER_DAY, bonus=bonus, price=IMG_PRICE_STARS, stars=stars),
         reply_markup=img_menu_kb(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -741,11 +939,12 @@ async def cmd_voice(message: types.Message):
     clear_user_modes(message.from_user.id)
     voice_mode_users.add(message.from_user.id)
     _, free_left = get_daily_quota(message.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
+    bonus = get_bonus_count(message.from_user.id, "bonus_voice")
     stars = get_stars(message.from_user.id)
     await message.answer(
-        t(message.from_user.id, "voice_prompt", free=free_left, total=FREE_VOICE_PER_DAY, price=VOICE_PRICE_STARS, stars=stars),
+        t(message.from_user.id, "voice_prompt", free=free_left, total=FREE_VOICE_PER_DAY, bonus=bonus, price=VOICE_PRICE_STARS, stars=stars),
         reply_markup=back_to_main_kb(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -754,15 +953,22 @@ async def cmd_wallet(message: types.Message):
     ensure_user(message.from_user)
     clear_user_modes(message.from_user.id)
     stars = get_stars(message.from_user.id)
-    wallet = get_user_wallet(message.from_user.id) or "не указан"
     await message.answer(
-        f"💳 **Твой кошелёк**\n\n"
-        f"💰 Баланс: **{stars} ⭐**\n"
-        f"🏦 Реквизиты: `{wallet}`\n"
-        f"📤 Минимум на вывод: **{MIN_WITHDRAW_STARS} ⭐**",
+        f"⭐ <b>Кошелёк (только Telegram Stars)</b>\n\n"
+        f"💰 Твой баланс: <b>{stars} ⭐</b>\n"
+        f"📥 Пополнение: только звёздами\n"
+        f"📤 Вывод: только звёздами от <b>{MIN_WITHDRAW_STARS} ⭐</b>",
         reply_markup=wallet_menu_kb(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
+
+
+@dp.message(Command("ref"))
+async def cmd_ref(message: types.Message):
+    ensure_user(message.from_user)
+    clear_user_modes(message.from_user.id)
+    text, kb = build_ref_menu_text(message.from_user.id)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.message(Command("games"))
@@ -772,9 +978,9 @@ async def cmd_games(message: types.Message):
     stars = get_stars(message.from_user.id)
     bet = user_bets.get(message.from_user.id, 10)
     await message.answer(
-        f"🎮 **Мини-игры на звёзды**\nБаланс: **{stars} ⭐** | Ставка: **{bet} ⭐**",
+        f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>",
         reply_markup=games_menu(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -785,24 +991,24 @@ async def cmd_balance(message: types.Message):
     stars, played, total_won = get_user_stats(message.from_user.id)
     _, img_free = get_daily_quota(message.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
     _, voice_free = get_daily_quota(message.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-    wallet = get_user_wallet(message.from_user.id) or "не указан"
+    rstat = get_ref_stats(message.from_user.id)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Кошелёк и вывод", callback_data="wallet_menu")],
-            [InlineKeyboardButton(text=t(message.from_user.id, "btn_topup"), callback_data="buy_stars")],
+            [InlineKeyboardButton(text="⭐ Кошелёк и вывод", callback_data="wallet_menu")],
+            [InlineKeyboardButton(text="👥 Пригласить друзей", callback_data="ref_menu")],
             [InlineKeyboardButton(text=t(message.from_user.id, "btn_back"), callback_data="back_main")],
         ]
     )
     await message.answer(
-        f"👤 **Профиль**\n\n"
-        f"🆔 ID: `{message.from_user.id}`\n"
-        f"💰 Баланс: **{stars} ⭐**\n"
-        f"💳 Кошелёк: `{wallet}`\n"
-        f"🎨 Бесплатных фото сегодня: **{img_free}/{FREE_IMG_PER_DAY}**\n"
-        f"🎙 Бесплатных смен голоса: **{voice_free}/{FREE_VOICE_PER_DAY}**\n"
-        f"🎲 Сыграно игр: **{played}** | Выиграно: **{total_won} ⭐**",
+        f"👤 <b>Профиль</b>\n\n"
+        f"🆔 ID: <code>{message.from_user.id}</code>\n"
+        f"💰 Баланс: <b>{stars} ⭐</b>\n"
+        f"🎨 Фото сегодня: <b>{img_free}/{FREE_IMG_PER_DAY}</b> (+бонус: <b>{rstat['bonus_img']}</b>)\n"
+        f"🎙 Смен голоса сегодня: <b>{voice_free}/{FREE_VOICE_PER_DAY}</b> (+бонус: <b>{rstat['bonus_voice']}</b>)\n"
+        f"👥 Приглашено друзей: <b>{rstat['count']}</b>\n"
+        f"🎲 Игр: <b>{played}</b> | Выиграно: <b>{total_won} ⭐</b>",
         reply_markup=kb,
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -811,18 +1017,19 @@ async def cmd_help(message: types.Message):
     ensure_user(message.from_user)
     clear_user_modes(message.from_user.id)
     await message.answer(
-        "ℹ️ **Возможности НейроКента:**\n\n"
-        "• **🤖 Нейросеть** — чат, решение заданий по фото (по твоей подписи), работа с файлами `.docx`/`.xlsx`/`.txt` и создание Word/Excel.\n"
-        f"• **🎨 Создать фото** — {FREE_IMG_PER_DAY} бесплатно в день, далее `{IMG_PRICE_STARS} ⭐`.\n"
-        f"• **🎙 Смена голоса** — 4 эффекта, {FREE_VOICE_PER_DAY} бесплатно в день, далее `{VOICE_PRICE_STARS} ⭐`.\n"
-        f"• **💳 Кошелёк и вывод** — привязка реквизитов и вывод от `{MIN_WITHDRAW_STARS} ⭐`.\n"
-        "• **🎮 Мини-игры** — 4 игры со ставками `10–200 ⭐`.",
+        "ℹ️ <b>Возможности НейроКента:</b>\n\n"
+        "• <b>🤖 Нейросеть</b> — чат, решение заданий по фото (по твоей подписи), работа с файлами <code>.docx</code>/<code>.xlsx</code>/<code>.txt</code> и создание Word/Excel.\n"
+        f"• <b>🎨 Создать фото</b> — {FREE_IMG_PER_DAY} бесплатно/день, далее <b>{IMG_PRICE_STARS} ⭐</b>.\n"
+        f"• <b>🎙 Смена голоса</b> — голосовое, текст или файл в 4 голоса ({FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b>).\n"
+        f"• <b>👥 Пригласить</b> — за 1 друга на выбор +{REF_REWARD_STARS} ⭐, +{REF_REWARD_IMG} фото или +{REF_REWARD_VOICE} смена голоса.\n"
+        f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).\n"
+        "• <b>🎮 Мини-игры</b> — 4 игры со ставками 10–200 ⭐.",
         reply_markup=back_to_main_kb(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
-# --- НАВИГАЦИЯ ---
+# --- НАВИГАЦИЯ И РЕФЕРАЛКА ---
 @dp.callback_query(F.data == "back_main")
 async def cb_back(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
@@ -830,7 +1037,53 @@ async def cb_back(call: types.CallbackQuery):
     await call.message.edit_text(
         t(call.from_user.id, "main_menu", stars=stars),
         reply_markup=main_menu(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "ref_menu")
+async def cb_ref_menu(call: types.CallbackQuery):
+    clear_user_modes(call.from_user.id)
+    text, kb = build_ref_menu_text(call.from_user.id)
+    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("ref_claim_"))
+async def cb_ref_claim(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    choice = call.data.replace("ref_claim_", "")
+    stats = get_ref_stats(user_id)
+    if stats["unclaimed"] <= 0:
+        return await call.answer("Нет доступных наград. Пригласи друзей по своей ссылке!", show_alert=True)
+
+    cur.execute("UPDATE users SET ref_unclaimed = ref_unclaimed - 1 WHERE user_id = ? AND ref_unclaimed > 0", (user_id,))
+    if choice == "stars":
+        update_stars(user_id, REF_REWARD_STARS)
+        cur.execute("UPDATE users SET ref_stars_earned = COALESCE(ref_stars_earned, 0) + ? WHERE user_id = ?", (REF_REWARD_STARS, user_id))
+        reward_label = f"+{REF_REWARD_STARS} ⭐"
+    elif choice == "img":
+        update_bonus_count(user_id, "bonus_img", REF_REWARD_IMG)
+        cur.execute("UPDATE users SET ref_img_earned = COALESCE(ref_img_earned, 0) + ? WHERE user_id = ?", (REF_REWARD_IMG, user_id))
+        reward_label = f"+{REF_REWARD_IMG} генерации фото"
+    elif choice == "voice":
+        update_bonus_count(user_id, "bonus_voice", REF_REWARD_VOICE)
+        cur.execute("UPDATE users SET ref_voice_earned = COALESCE(ref_voice_earned, 0) + ? WHERE user_id = ?", (REF_REWARD_VOICE, user_id))
+        reward_label = f"+{REF_REWARD_VOICE} смена голоса"
+    else:
+        return await call.answer()
+    conn.commit()
+
+    updated = get_ref_stats(user_id)
+    await call.answer(f"Награда получена: {reward_label}!", show_alert=True)
+    text, kb = build_ref_menu_text(user_id)
+    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+    await notify_admin(
+        f"🎁 <b>Забрана награда за приглашение</b>\n\n"
+        f"👤 Пользователь: {get_user_display(user_id)}\n"
+        f"🏆 Выбрал: <b>{reward_label}</b>\n"
+        f"📊 Его итоги: приглашено <b>{updated['count']}</b> | "
+        f"получено: <b>{updated['stars_earned']} ⭐</b>, <b>{updated['img_earned']} фото</b>, <b>{updated['voice_earned']} голос</b>"
     )
 
 
@@ -839,64 +1092,53 @@ async def cb_profile(call: types.CallbackQuery):
     stars, played, total_won = get_user_stats(call.from_user.id)
     _, img_free = get_daily_quota(call.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
     _, voice_free = get_daily_quota(call.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-    wallet = get_user_wallet(call.from_user.id) or "не указан"
+    rstat = get_ref_stats(call.from_user.id)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Кошелёк и вывод", callback_data="wallet_menu")],
-            [InlineKeyboardButton(text=t(call.from_user.id, "btn_topup"), callback_data="buy_stars")],
+            [InlineKeyboardButton(text="⭐ Кошелёк и вывод", callback_data="wallet_menu")],
+            [InlineKeyboardButton(text="👥 Пригласить друзей", callback_data="ref_menu")],
             [InlineKeyboardButton(text=t(call.from_user.id, "btn_back"), callback_data="back_main")],
         ]
     )
     await call.message.edit_text(
-        f"👤 **Профиль**\n\n"
-        f"🆔 ID: `{call.from_user.id}`\n"
-        f"💰 Баланс: **{stars} ⭐**\n"
-        f"💳 Кошелёк: `{wallet}`\n"
-        f"🎨 Бесплатных фото сегодня: **{img_free}/{FREE_IMG_PER_DAY}**\n"
-        f"🎙 Бесплатных смен голоса: **{voice_free}/{FREE_VOICE_PER_DAY}**\n"
-        f"🎲 Сыграно игр: **{played}** | Выиграно: **{total_won} ⭐**",
+        f"👤 <b>Профиль</b>\n\n"
+        f"🆔 ID: <code>{call.from_user.id}</code>\n"
+        f"💰 Баланс: <b>{stars} ⭐</b>\n"
+        f"🎨 Фото сегодня: <b>{img_free}/{FREE_IMG_PER_DAY}</b> (+бонус: <b>{rstat['bonus_img']}</b>)\n"
+        f"🎙 Смен голоса сегодня: <b>{voice_free}/{FREE_VOICE_PER_DAY}</b> (+бонус: <b>{rstat['bonus_voice']}</b>)\n"
+        f"👥 Приглашено друзей: <b>{rstat['count']}</b>\n"
+        f"🎲 Игр: <b>{played}</b> | Выиграно: <b>{total_won} ⭐</b>",
         reply_markup=kb,
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
 @dp.callback_query(F.data == "help_menu")
 async def cb_help(call: types.CallbackQuery):
     await call.message.edit_text(
-        "ℹ️ **Возможности НейроКента:**\n\n"
-        "• **🤖 Нейросеть** — чат, решение заданий по фото, работа с файлами и создание Word/Excel.\n"
-        f"• **🎨 Создать фото** — {FREE_IMG_PER_DAY} бесплатно/день, далее `{IMG_PRICE_STARS} ⭐`.\n"
-        f"• **🎙 Смена голоса** — 4 эффекта, {FREE_VOICE_PER_DAY} бесплатно/день, далее `{VOICE_PRICE_STARS} ⭐`.\n"
-        f"• **💳 Кошелёк** — вывод от `{MIN_WITHDRAW_STARS} ⭐`.\n"
-        "• **🎮 Мини-игры** — ставки `10–200 ⭐`.",
+        "ℹ️ <b>Возможности НейроКента:</b>\n\n"
+        "• <b>🤖 Нейросеть</b> — чат, решение заданий по фото, работа с файлами и создание Word/Excel.\n"
+        f"• <b>🎨 Создать фото</b> — {FREE_IMG_PER_DAY} бесплатно/день, далее <b>{IMG_PRICE_STARS} ⭐</b>.\n"
+        f"• <b>🎙 Смена голоса</b> — голосовое, текст или файл в 4 голоса ({FREE_VOICE_PER_DAY} бесплатно/день, далее <b>{VOICE_PRICE_STARS} ⭐</b>).\n"
+        f"• <b>👥 Пригласить</b> — за 1 друга на выбор +{REF_REWARD_STARS} ⭐, +{REF_REWARD_IMG} фото или +{REF_REWARD_VOICE} смена голоса.\n"
+        f"• <b>⭐ Кошелёк</b> — пополнение и вывод только звёздами (вывод от <b>{MIN_WITHDRAW_STARS} ⭐</b>).",
         reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
-# --- КОШЕЛЁК И ВЫВОД ОТ 200 ЗВЁЗД ---
+# --- КОШЕЛЁК И ВЫВОД ТОЛЬКО ЗВЁЗДАМИ (ОТ 200 ⭐) ---
 @dp.callback_query(F.data == "wallet_menu")
 async def cb_wallet_menu(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     stars = get_stars(call.from_user.id)
-    wallet = get_user_wallet(call.from_user.id) or "не указан"
     await call.message.edit_text(
-        f"💳 **Твой кошелёк**\n\n"
-        f"💰 Баланс: **{stars} ⭐**\n"
-        f"🏦 Реквизиты: `{wallet}`\n"
-        f"📤 Минимум на вывод: **{MIN_WITHDRAW_STARS} ⭐**",
+        f"⭐ <b>Кошелёк (только Telegram Stars)</b>\n\n"
+        f"💰 Твой баланс: <b>{stars} ⭐</b>\n"
+        f"📥 Пополнение: только звёздами\n"
+        f"📤 Вывод: только звёздами от <b>{MIN_WITHDRAW_STARS} ⭐</b>",
         reply_markup=wallet_menu_kb(call.from_user.id),
-        parse_mode="Markdown",
-    )
-
-
-@dp.callback_query(F.data == "wallet_set")
-async def cb_wallet_set(call: types.CallbackQuery):
-    clear_user_modes(call.from_user.id)
-    wallet_input_users.add(call.from_user.id)
-    await call.message.edit_text(
-        "✏️ Отправь в чат свои реквизиты для вывода (например, TON-кошелёк, номер карты или СБП + банк):",
-        reply_markup=back_to_main_kb(call.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -904,9 +1146,6 @@ async def cb_wallet_set(call: types.CallbackQuery):
 async def cb_wallet_withdraw(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     stars = get_stars(call.from_user.id)
-    wallet = get_user_wallet(call.from_user.id)
-    if not wallet:
-        return await call.answer("Сначала привяжи реквизиты кошелька!", show_alert=True)
     if stars < MIN_WITHDRAW_STARS:
         return await call.answer(
             f"Минимум для вывода — {MIN_WITHDRAW_STARS} ⭐ (у тебя {stars} ⭐).",
@@ -914,12 +1153,12 @@ async def cb_wallet_withdraw(call: types.CallbackQuery):
         )
     withdraw_input_users.add(call.from_user.id)
     await call.message.edit_text(
-        f"💸 **Заявка на вывод**\n\n"
-        f"Доступно: **{stars} ⭐**\n"
-        f"Кошелёк: `{wallet}`\n\n"
-        f"Введи сумму звёзд для вывода (целое число от **{MIN_WITHDRAW_STARS}** до **{stars}**):",
+        f"📤 <b>Заявка на вывод звёзд</b>\n\n"
+        f"Вывод осуществляется <b>только в Telegram Stars</b> на твой аккаунт.\n"
+        f"Доступно: <b>{stars} ⭐</b>\n\n"
+        f"Введи количество звёзд для вывода (целое число от <b>{MIN_WITHDRAW_STARS}</b> до <b>{stars}</b>):",
         reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -929,23 +1168,23 @@ async def cb_admin_withdraw_action(call: types.CallbackQuery):
     action = parts[1]
     wd_id = int(parts[2])
 
-    cur.execute("SELECT user_id, amount, wallet, status FROM withdrawals WHERE id = ?", (wd_id,))
+    cur.execute("SELECT user_id, amount, status FROM withdrawals WHERE id = ?", (wd_id,))
     row = cur.fetchone()
     if not row:
         return await call.answer("Заявка не найдена.", show_alert=True)
-    target_user_id, amount, wallet, status = row
+    target_user_id, amount, status = row
     if status != "pending":
         return await call.answer(f"Заявка #{wd_id} уже обработана ({status}).", show_alert=True)
 
     if action == "approve":
         cur.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wd_id,))
         conn.commit()
-        await call.message.edit_text(call.message.text + "\n\n✅ **Статус: ВЫПЛАЧЕНО**", parse_mode="Markdown")
+        await call.message.edit_text(call.message.html_text + "\n\n✅ <b>Статус: ВЫПЛАЧЕНО</b>", parse_mode="HTML")
         try:
             await bot.send_message(
                 target_user_id,
-                f"✅ Твоя заявка на вывод **#{wd_id}** (**{amount} ⭐** на `{wallet}`) выполнена!",
-                parse_mode="Markdown",
+                f"✅ Твоя заявка на вывод <b>#{wd_id}</b> (<b>{amount} ⭐</b>) выполнена!",
+                parse_mode="HTML",
             )
         except Exception:
             pass
@@ -953,12 +1192,12 @@ async def cb_admin_withdraw_action(call: types.CallbackQuery):
         cur.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wd_id,))
         conn.commit()
         update_stars(target_user_id, amount)
-        await call.message.edit_text(call.message.text + "\n\n❌ **Статус: ОТКЛОНЕНО (звёзды возвращены)**", parse_mode="Markdown")
+        await call.message.edit_text(call.message.html_text + "\n\n❌ <b>Статус: ОТКЛОНЕНО (звёзды возвращены)</b>", parse_mode="HTML")
         try:
             await bot.send_message(
                 target_user_id,
-                f"❌ Заявка на вывод **#{wd_id}** (**{amount} ⭐**) отклонена. Звёзды возвращены на твой баланс.",
-                parse_mode="Markdown",
+                f"❌ Заявка на вывод <b>#{wd_id}</b> (<b>{amount} ⭐</b>) отклонена. Звёзды возвращены на твой баланс.",
+                parse_mode="HTML",
             )
         except Exception:
             pass
@@ -971,9 +1210,9 @@ async def cb_games(call: types.CallbackQuery):
     stars = get_stars(call.from_user.id)
     bet = user_bets.get(call.from_user.id, 10)
     await call.message.edit_text(
-        f"🎮 **Мини-игры на звёзды**\nБаланс: **{stars} ⭐** | Ставка: **{bet} ⭐**",
+        f"🎮 <b>Мини-игры на звёзды</b>\nБаланс: <b>{stars} ⭐</b> | Ставка: <b>{bet} ⭐</b>",
         reply_markup=games_menu(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1003,12 +1242,12 @@ async def play_coin(call: types.CallbackQuery):
         win = int(bet * 1.85)
         bal = update_stars(call.from_user.id, win)
         record_game_stats(call.from_user.id, win)
-        text = f"🪙 Выпал **Орёл**! Выигрыш **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        text = f"🪙 Выпал <b>Орёл</b>! Выигрыш <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
     else:
         bal = get_stars(call.from_user.id)
         record_game_stats(call.from_user.id, 0)
-        text = f"🪙 Выпала **Решка**. Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+        text = f"🪙 Выпала <b>Решка</b>. Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "play_dice")
@@ -1024,12 +1263,12 @@ async def play_dice(call: types.CallbackQuery):
         win = int(bet * 1.85)
         bal = update_stars(call.from_user.id, win)
         record_game_stats(call.from_user.id, win)
-        text = f"🎲 Выпало **{val}**! Победа **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        text = f"🎲 Выпало <b>{val}</b>! Победа <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
     else:
         bal = get_stars(call.from_user.id)
         record_game_stats(call.from_user.id, 0)
-        text = f"🎲 Выпало **{val}** (нужно 4–6). Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
-    await call.message.answer(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+        text = f"🎲 Выпало <b>{val}</b> (нужно 4–6). Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+    await call.message.answer(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "play_mines")
@@ -1042,12 +1281,12 @@ async def play_mines(call: types.CallbackQuery):
         win = int(bet * 1.5)
         bal = update_stars(call.from_user.id, win)
         record_game_stats(call.from_user.id, win)
-        text = f"💎 Чистая клетка! Забрал **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        text = f"💎 Чистая клетка! Забрал <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
     else:
         bal = get_stars(call.from_user.id)
         record_game_stats(call.from_user.id, 0)
-        text = f"💣 Бум! Попал на мину. Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+        text = f"💣 Бум! Попал на мину. Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "play_slots")
@@ -1061,17 +1300,17 @@ async def play_slots(call: types.CallbackQuery):
         win = bet * 5
         bal = update_stars(call.from_user.id, win)
         record_game_stats(call.from_user.id, win)
-        text = f"🎰 **7️⃣ 7️⃣ 7️⃣ ДЖЕКПОТ!** Выигрыш **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        text = f"🎰 <b>7️⃣ 7️⃣ 7️⃣ ДЖЕКПОТ!</b> Выигрыш <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
     elif roll < 0.388:
         win = int(bet * 1.5)
         bal = update_stars(call.from_user.id, win)
         record_game_stats(call.from_user.id, win)
-        text = f"🎰 **🍒 🍒 🍋** Два совпадения! Выигрыш **+{win} ⭐**\nБаланс: **{bal} ⭐**"
+        text = f"🎰 <b>🍒 🍒 🍋</b> Два совпадения! Выигрыш <b>+{win} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
     else:
         bal = get_stars(call.from_user.id)
         record_game_stats(call.from_user.id, 0)
-        text = f"🎰 **🍋 🍇 🔔** Мимо. Проигрыш **-{bet} ⭐**\nБаланс: **{bal} ⭐**"
-    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="Markdown")
+        text = f"🎰 <b>🍋 🍇 🔔</b> Мимо. Проигрыш <b>-{bet} ⭐</b>\nБаланс: <b>{bal} ⭐</b>"
+    await call.message.edit_text(text, reply_markup=games_menu(call.from_user.id), parse_mode="HTML")
 
 
 # --- ПОПОЛНЕНИЕ TELEGRAM STARS ---
@@ -1084,7 +1323,7 @@ async def cb_buy_stars(call: types.CallbackQuery):
             [InlineKeyboardButton(text=t(call.from_user.id, "btn_back"), callback_data="back_main")],
         ]
     )
-    await call.message.edit_text("⭐ Выбери пакет звёзд для пополнения:", reply_markup=kb)
+    await call.message.edit_text("⭐ Выбери пакет Telegram Stars для пополнения:", reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("direct_"))
@@ -1110,9 +1349,9 @@ async def on_payment(message: types.Message):
     amount = message.successful_payment.total_amount
     bal = update_stars(message.from_user.id, amount)
     await message.answer(
-        f"✅ Оплата прошла успешно! Начислено **+{amount} ⭐**.\nБаланс: **{bal} ⭐**",
+        f"✅ Оплата прошла успешно! Начислено <b>+{amount} ⭐</b>.\nБаланс: <b>{bal} ⭐</b>",
         reply_markup=main_menu(message.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1124,7 +1363,7 @@ async def cb_ai_start(call: types.CallbackQuery):
     await call.message.edit_text(
         t(call.from_user.id, "ai_prompt"),
         reply_markup=ai_menu_kb(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1133,11 +1372,12 @@ async def cb_img_start(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     img_mode_users.add(call.from_user.id)
     _, free_left = get_daily_quota(call.from_user.id, "img_date", "img_count", FREE_IMG_PER_DAY)
+    bonus = get_bonus_count(call.from_user.id, "bonus_img")
     stars = get_stars(call.from_user.id)
     await call.message.edit_text(
-        t(call.from_user.id, "img_prompt", free=free_left, total=FREE_IMG_PER_DAY, price=IMG_PRICE_STARS, stars=stars),
+        t(call.from_user.id, "img_prompt", free=free_left, total=FREE_IMG_PER_DAY, bonus=bonus, price=IMG_PRICE_STARS, stars=stars),
         reply_markup=img_menu_kb(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1146,11 +1386,12 @@ async def cb_voice_start(call: types.CallbackQuery):
     clear_user_modes(call.from_user.id)
     voice_mode_users.add(call.from_user.id)
     _, free_left = get_daily_quota(call.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
+    bonus = get_bonus_count(call.from_user.id, "bonus_voice")
     stars = get_stars(call.from_user.id)
     await call.message.edit_text(
-        t(call.from_user.id, "voice_prompt", free=free_left, total=FREE_VOICE_PER_DAY, price=VOICE_PRICE_STARS, stars=stars),
+        t(call.from_user.id, "voice_prompt", free=free_left, total=FREE_VOICE_PER_DAY, bonus=bonus, price=VOICE_PRICE_STARS, stars=stars),
         reply_markup=back_to_main_kb(call.from_user.id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1160,16 +1401,29 @@ async def cb_ai_clear(call: types.CallbackQuery):
     await call.answer("История диалога очищена!", show_alert=False)
 
 
-# --- ОБРАБОТКА ГОЛОСОВЫХ И АУДИО (СМЕНА ГОЛОСА) ---
+# --- СМЕНА ГОЛОСА (ГОЛОСОВОЕ / АУДИО / ТЕКСТ / ФАЙЛ) ---
+def voice_price_label(user_id: int) -> str:
+    _, free_left = get_daily_quota(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
+    bonus = get_bonus_count(user_id, "bonus_voice")
+    if free_left > 0:
+        return f"бесплатно (сегодня {free_left}/{FREE_VOICE_PER_DAY})"
+    if bonus > 0:
+        return f"бесплатно (бонус за друзей: {bonus})"
+    return f"{VOICE_PRICE_STARS} ⭐"
+
+
 @dp.message(F.voice | F.audio)
 async def handle_voice_upload(message: types.Message):
     ensure_user(message.from_user)
     file_obj = message.voice or message.audio
-    pending_voice_files[message.from_user.id] = file_obj.file_id
-    _, free_left = get_daily_quota(message.from_user.id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-    price_info = f"бесплатно (осталось {free_left}/{FREE_VOICE_PER_DAY})" if free_left > 0 else f"{VOICE_PRICE_STARS} ⭐"
+    ext = ".ogg"
+    if message.audio and message.audio.file_name:
+        _, parsed_ext = os.path.splitext(message.audio.file_name)
+        if parsed_ext:
+            ext = parsed_ext.lower()
+    pending_voice_tasks[message.from_user.id] = {"type": "audio", "file_id": file_obj.file_id, "ext": ext}
     await message.answer(
-        f"🎙 Аудио получено! Выбери голос, на который поменять ({price_info}):",
+        f"🎙 Аудио получено! Выбери голос ({voice_price_label(message.from_user.id)}):",
         reply_markup=voice_choice_kb(message.from_user.id),
     )
 
@@ -1178,43 +1432,56 @@ async def handle_voice_upload(message: types.Message):
 async def cb_apply_voice_effect(call: types.CallbackQuery):
     user_id = call.from_user.id
     effect_key = call.data.replace("vfx_", "")
-    file_id = pending_voice_files.get(user_id)
-    if not file_id:
-        return await call.answer("Сначала отправь голосовое сообщение или аудио!", show_alert=True)
+    task = pending_voice_tasks.get(user_id)
+    if not task:
+        return await call.answer("Сначала отправь голосовое, текст (в режиме голоса) или файл!", show_alert=True)
 
     _, free_left = get_daily_quota(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-    is_paid = free_left == 0
-    if is_paid and get_stars(user_id) < VOICE_PRICE_STARS:
+    bonus = get_bonus_count(user_id, "bonus_voice")
+    mode = "daily" if free_left > 0 else ("bonus" if bonus > 0 else "paid")
+
+    if mode == "paid" and get_stars(user_id) < VOICE_PRICE_STARS:
         return await call.answer(f"Нужно {VOICE_PRICE_STARS} ⭐ для смены голоса!", show_alert=True)
 
     await call.answer("Обрабатываю голос...")
     wait_msg = await call.message.answer("🎙 Меняю голос, подожди пару секунд...")
 
     try:
-        buf = io.BytesIO()
-        await bot.download(file_id, destination=buf)
-        result_bytes = await process_voice_effect(buf.getvalue(), effect_key)
-
-        increment_daily_usage(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-        if is_paid:
-            bal = update_stars(user_id, -VOICE_PRICE_STARS)
-            status_line = f"Списано: **{VOICE_PRICE_STARS} ⭐** | Баланс: **{bal} ⭐**"
+        if task["type"] == "audio":
+            buf = io.BytesIO()
+            await bot.download(task["file_id"], destination=buf)
+            raw_audio = buf.getvalue()
+            in_ext = task.get("ext", ".ogg")
         else:
+            lang = get_user_lang(user_id) or "ru"
+            raw_audio = await synthesize_text_to_mp3(task["text"], lang_code=lang)
+            in_ext = ".mp3"
+
+        result_bytes = await process_voice_effect(raw_audio, effect_key, in_ext=in_ext)
+
+        if mode == "daily":
+            increment_daily_usage(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
             _, left_now = get_daily_quota(user_id, "voice_date", "voice_count", FREE_VOICE_PER_DAY)
-            status_line = f"Бесплатно! Осталось сегодня: **{left_now}/{FREE_VOICE_PER_DAY}**"
+            status_line = f"Бесплатно! Осталось сегодня: <b>{left_now}/{FREE_VOICE_PER_DAY}</b>"
+        elif mode == "bonus":
+            left_bonus = update_bonus_count(user_id, "bonus_voice", -1)
+            status_line = f"Использован бонус за друзей! Осталось бонусных: <b>{left_bonus}</b>"
+        else:
+            bal = update_stars(user_id, -VOICE_PRICE_STARS)
+            status_line = f"Списано: <b>{VOICE_PRICE_STARS} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
 
         effect_name = VOICE_EFFECTS[effect_key][0]
         await wait_msg.delete()
         await call.message.answer_voice(
             BufferedInputFile(result_bytes, filename="changed_voice.ogg"),
-            caption=f"✨ Готово! Эффект: **{effect_name}**\n{status_line}",
+            caption=f"✨ Готово! Эффект: <b>{effect_name}</b>\n{status_line}",
             reply_markup=voice_choice_kb(user_id),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     except FileNotFoundError:
-        await wait_msg.edit_text("⚠️ На сервере не установлен `ffmpeg`, смена голоса временно недоступна.")
+        await wait_msg.edit_text("⚠️ На сервере не установлен <code>ffmpeg</code>, смена голоса временно недоступна.", parse_mode="HTML")
     except Exception as e:
-        await wait_msg.edit_text(f"Ошибка при смене голоса (звёзды не списаны): {e}")
+        await wait_msg.edit_text(f"Ошибка при смене голоса (звёзды не списаны): {html.escape(str(e))}", parse_mode="HTML")
 
 
 # --- УМНОЕ РЕШЕНИЕ ПО ФОТО ---
@@ -1226,7 +1493,7 @@ async def handle_photo_task(message: types.Message):
     ai_mode_users.add(user_id)
 
     if not ai_client:
-        return await message.answer("⚠️ ИИ не подключён (добавь `AI_API_KEY`).", parse_mode="Markdown")
+        return await message.answer("⚠️ ИИ не подключён (добавь <code>AI_API_KEY</code>).", parse_mode="HTML")
 
     wait_msg = await message.answer("🔍 Решаю задание с фото...")
     try:
@@ -1281,30 +1548,59 @@ async def handle_photo_task(message: types.Message):
         await wait_msg.edit_text(f"Ошибка при решении по фото: {e}", reply_markup=ai_menu_kb(user_id))
 
 
-# --- РАБОТА С ФАЙЛАМИ В РЕЖИМЕ ИИ ---
+# --- ОБРАБОТКА ФАЙЛОВ (ДЛЯ ГОЛОСА И ДЛЯ ИИ) ---
 @dp.message(F.document)
 async def handle_document_task(message: types.Message):
     ensure_user(message.from_user)
     user_id = message.from_user.id
-    clear_user_modes(user_id)
-    ai_mode_users.add(user_id)
-
-    if not ai_client:
-        return await message.answer("⚠️ ИИ не подключён (добавь `AI_API_KEY`).", parse_mode="Markdown")
-
     doc = message.document
     fname = doc.file_name or "file.txt"
-    wait_msg = await message.answer(f"📂 Читаю файл `{fname}`...", parse_mode="Markdown")
+    lower = fname.lower()
 
+    # 1. Аудиофайл, отправленный как документ -> смена голоса
+    if lower.endswith(AUDIO_EXTS):
+        _, ext = os.path.splitext(lower)
+        pending_voice_tasks[user_id] = {"type": "audio", "file_id": doc.file_id, "ext": ext or ".mp3"}
+        return await message.answer(
+            f"🎙 Аудиофайл <code>{html.escape(fname)}</code> получен! Выбери голос ({voice_price_label(user_id)}):",
+            reply_markup=voice_choice_kb(user_id),
+            parse_mode="HTML",
+        )
+
+    # 2. Текстовый файл в режиме смены голоса -> озвучиваем и меняем голос
+    if user_id in voice_mode_users:
+        buf = io.BytesIO()
+        await bot.download(doc, destination=buf)
+        extracted = extract_text_from_file(fname, buf.getvalue()).strip()
+        if not extracted:
+            return await message.answer(
+                "⚠️ Для смены голоса из файла отправь аудио (<code>.mp3</code>, <code>.wav</code>, <code>.ogg</code>, <code>.m4a</code>) или текстовый файл (<code>.txt</code>, <code>.docx</code>).",
+                reply_markup=back_to_main_kb(user_id),
+                parse_mode="HTML",
+            )
+        pending_voice_tasks[user_id] = {"type": "text", "text": extracted}
+        return await message.answer(
+            f"🎙 Текст из файла <code>{html.escape(fname)}</code> готов к озвучке! Выбери голос ({voice_price_label(user_id)}):",
+            reply_markup=voice_choice_kb(user_id),
+            parse_mode="HTML",
+        )
+
+    # 3. Работа с файлами в режиме ИИ
+    clear_user_modes(user_id)
+    ai_mode_users.add(user_id)
+    if not ai_client:
+        return await message.answer("⚠️ ИИ не подключён (добавь <code>AI_API_KEY</code>).", parse_mode="HTML")
+
+    wait_msg = await message.answer(f"📂 Читаю файл <code>{html.escape(fname)}</code>...", parse_mode="HTML")
     try:
         buf = io.BytesIO()
         await bot.download(doc, destination=buf)
         content = extract_text_from_file(fname, buf.getvalue())
         if not content.strip():
             return await wait_msg.edit_text(
-                "⚠️ Поддерживаются файлы `.docx`, `.xlsx`, `.txt`, `.csv`, `.md` (файл оказался пустым или неподдерживаемого формата).",
+                "⚠️ Поддерживаются файлы <code>.docx</code>, <code>.xlsx</code>, <code>.txt</code>, <code>.csv</code>, <code>.md</code> (файл пуст или формат не поддерживается).",
                 reply_markup=ai_menu_kb(user_id),
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
 
         task_text = (message.caption or "Проанализируй этот файл, выдели главное и помоги с ним.").strip()
@@ -1336,7 +1632,7 @@ def extract_json_payload(text: str):
     return None
 
 
-# --- ТЕКСТОВЫЕ СООБЩЕНИЯ (КОШЕЛЁК, ВЫВОД, КАРТИНКИ, ИИ) ---
+# --- ТЕКСТОВЫЕ СООБЩЕНИЯ (ВЫВОД, ГОЛОС ИЗ ТЕКСТА, КАРТИНКИ, ИИ) ---
 @dp.message(F.text)
 async def handle_text_modes(message: types.Message):
     ensure_user(message.from_user)
@@ -1344,103 +1640,98 @@ async def handle_text_modes(message: types.Message):
     if message.text.startswith("/"):
         return
 
-    # 1. Сохранение реквизитов кошелька
-    if user_id in wallet_input_users:
-        wallet_str = message.text.strip()[:120]
-        set_user_wallet(user_id, wallet_str)
-        wallet_input_users.discard(user_id)
-        return await message.answer(
-            f"✅ Кошелёк сохранён: `{wallet_str}`",
-            reply_markup=wallet_menu_kb(user_id),
-            parse_mode="Markdown",
-        )
-
-    # 2. Создание заявки на вывод от 200 звёзд
+    # 1. Заявка на вывод звёзд (от 200 ⭐)
     if user_id in withdraw_input_users:
         raw_amt = message.text.strip()
         if not raw_amt.isdigit():
-            return await message.answer("Введи сумму целым числом, например: `200`", parse_mode="Markdown")
+            return await message.answer("Введи количество звёзд целым числом, например: <code>200</code>", parse_mode="HTML")
         amount = int(raw_amt)
         stars = get_stars(user_id)
         if amount < MIN_WITHDRAW_STARS:
-            return await message.answer(f"Минимальная сумма вывода — **{MIN_WITHDRAW_STARS} ⭐**.", parse_mode="Markdown")
+            return await message.answer(f"Минимальная сумма вывода — <b>{MIN_WITHDRAW_STARS} ⭐</b>.", parse_mode="HTML")
         if amount > stars:
-            return await message.answer(f"Недостаточно звёзд. Твой баланс: **{stars} ⭐**.", parse_mode="Markdown")
+            return await message.answer(f"Недостаточно звёзд. Твой баланс: <b>{stars} ⭐</b>.", parse_mode="HTML")
 
-        wallet = get_user_wallet(user_id)
         update_stars(user_id, -amount)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         uname = f"@{message.from_user.username}" if message.from_user.username else f"id:{user_id}"
         cur.execute(
-            "INSERT INTO withdrawals (user_id, username, amount, wallet, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-            (user_id, uname, amount, wallet, now_str),
+            "INSERT INTO withdrawals (user_id, username, amount, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+            (user_id, uname, amount, now_str),
         )
         wd_id = cur.lastrowid
         conn.commit()
         withdraw_input_users.discard(user_id)
 
-        admin_id = get_admin_chat_id()
-        if admin_id:
-            admin_kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(text="✅ Выплачено", callback_data=f"wd_approve_{wd_id}"),
-                        InlineKeyboardButton(text="❌ Отклонить (вернуть ⭐)", callback_data=f"wd_reject_{wd_id}"),
-                    ]
+        admin_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Выплачено", callback_data=f"wd_approve_{wd_id}"),
+                    InlineKeyboardButton(text="❌ Отклонить (вернуть ⭐)", callback_data=f"wd_reject_{wd_id}"),
                 ]
-            )
-            try:
-                await bot.send_message(
-                    admin_id,
-                    f"🔔 **Новая заявка на вывод #{wd_id}**\n\n"
-                    f"👤 Пользователь: {uname} (`{user_id}`)\n"
-                    f"💰 Сумма: **{amount} ⭐**\n"
-                    f"💳 Кошелёк: `{wallet}`\n"
-                    f"🕒 Время: {now_str}",
-                    reply_markup=admin_kb,
-                    parse_mode="Markdown",
-                )
-            except Exception as e:
-                logging.error(f"Не удалось отправить уведомление админу: {e}")
+            ]
+        )
+        await notify_admin(
+            f"🔔 <b>Новая заявка на вывод звёзд #{wd_id}</b>\n\n"
+            f"👤 Пользователь: {get_user_display(user_id)}\n"
+            f"💰 Сумма: <b>{amount} ⭐</b> (вывод только звёздами)\n"
+            f"🕒 Время: {now_str}",
+            reply_markup=admin_kb,
+        )
 
         return await message.answer(
-            f"✅ Заявка на вывод **#{wd_id}** создана!\n"
-            f"Сумма: **{amount} ⭐** | Кошелёк: `{wallet}`\n"
+            f"✅ Заявка на вывод <b>#{wd_id}</b> создана!\n"
+            f"Сумма: <b>{amount} ⭐</b> (вывод звёздами на твой аккаунт Telegram)\n"
             f"Ожидай подтверждения администратора.",
             reply_markup=main_menu(user_id),
-            parse_mode="Markdown",
+            parse_mode="HTML",
+        )
+
+    # 2. Смена голоса из текстового сообщения
+    if user_id in voice_mode_users:
+        pending_voice_tasks[user_id] = {"type": "text", "text": message.text.strip()}
+        return await message.answer(
+            f"🎙 Текст получен! Выбери голос для озвучки ({voice_price_label(user_id)}):",
+            reply_markup=voice_choice_kb(user_id),
         )
 
     # 3. Генерация фотографий
     if user_id in img_mode_users:
         _, free_left = get_daily_quota(user_id, "img_date", "img_count", FREE_IMG_PER_DAY)
-        is_paid = free_left == 0
-        if is_paid and get_stars(user_id) < IMG_PRICE_STARS:
+        bonus = get_bonus_count(user_id, "bonus_img")
+        mode = "daily" if free_left > 0 else ("bonus" if bonus > 0 else "paid")
+
+        if mode == "paid" and get_stars(user_id) < IMG_PRICE_STARS:
             bal = get_stars(user_id)
             return await message.answer(
                 f"⛔ Бесплатные генерации ({FREE_IMG_PER_DAY}/{FREE_IMG_PER_DAY}) закончились.\n"
-                f"Цена: **{IMG_PRICE_STARS} ⭐**, баланс: **{bal} ⭐**.",
+                f"Цена: <b>{IMG_PRICE_STARS} ⭐</b>, баланс: <b>{bal} ⭐</b>.",
                 reply_markup=img_menu_kb(user_id),
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
 
         wait_msg = await message.answer("🎨 Рисую картинку, подожди 5–15 секунд...")
         try:
             en_prompt = await translate_to_image_prompt(message.text)
             img_bytes = await fetch_generated_image(en_prompt)
-            increment_daily_usage(user_id, "img_date", "img_count", FREE_IMG_PER_DAY)
-            if is_paid:
-                bal = update_stars(user_id, -IMG_PRICE_STARS)
-                status_line = f"Списано: **{IMG_PRICE_STARS} ⭐** | Баланс: **{bal} ⭐**"
-            else:
+
+            if mode == "daily":
+                increment_daily_usage(user_id, "img_date", "img_count", FREE_IMG_PER_DAY)
                 _, new_free = get_daily_quota(user_id, "img_date", "img_count", FREE_IMG_PER_DAY)
-                status_line = f"Бесплатно! Осталось сегодня: **{new_free}/{FREE_IMG_PER_DAY}**"
+                status_line = f"Бесплатно! Осталось сегодня: <b>{new_free}/{FREE_IMG_PER_DAY}</b>"
+            elif mode == "bonus":
+                left_bonus = update_bonus_count(user_id, "bonus_img", -1)
+                status_line = f"Использован бонус за друзей! Осталось бонусных: <b>{left_bonus}</b>"
+            else:
+                bal = update_stars(user_id, -IMG_PRICE_STARS)
+                status_line = f"Списано: <b>{IMG_PRICE_STARS} ⭐</b> | Баланс: <b>{bal} ⭐</b>"
+
             await wait_msg.delete()
             return await message.answer_photo(
                 BufferedInputFile(img_bytes, filename="neurokent_image.jpg"),
                 caption=f"✨ Готово!\n{status_line}",
                 reply_markup=img_menu_kb(user_id),
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
         except Exception as e:
             return await wait_msg.edit_text(f"Ошибка генерации (звёзды не списаны): {e}", reply_markup=img_menu_kb(user_id))
@@ -1449,7 +1740,7 @@ async def handle_text_modes(message: types.Message):
     if user_id not in ai_mode_users:
         return
     if not ai_client:
-        return await message.answer("⚠️ ИИ не подключён (добавь `AI_API_KEY`).", parse_mode="Markdown")
+        return await message.answer("⚠️ ИИ не подключён (добавь <code>AI_API_KEY</code>).", parse_mode="HTML")
 
     wait_msg = await message.answer("💭 Думаю...")
     history = chat_histories.setdefault(user_id, [])
@@ -1477,9 +1768,9 @@ async def handle_text_modes(message: types.Message):
                 history.append({"role": "assistant", "content": f"Создан файл {fname}"})
                 return await message.answer_document(
                     BufferedInputFile(buf.getvalue(), filename=fname),
-                    caption=f"📄 Готово: `{fname}`",
+                    caption=f"📄 Готово: <code>{html.escape(fname)}</code>",
                     reply_markup=ai_menu_kb(user_id),
-                    parse_mode="Markdown",
+                    parse_mode="HTML",
                 )
             if file_type == "xlsx":
                 buf = build_xlsx(data)
@@ -1490,9 +1781,9 @@ async def handle_text_modes(message: types.Message):
                 history.append({"role": "assistant", "content": f"Создан файл {fname}"})
                 return await message.answer_document(
                     BufferedInputFile(buf.getvalue(), filename=fname),
-                    caption=f"📊 Готово: `{fname}`",
+                    caption=f"📊 Готово: <code>{html.escape(fname)}</code>",
                     reply_markup=ai_menu_kb(user_id),
-                    parse_mode="Markdown",
+                    parse_mode="HTML",
                 )
 
         history.append({"role": "assistant", "content": reply})
@@ -1507,15 +1798,20 @@ async def handle_text_modes(message: types.Message):
 
 # --- ТОЧКА ВХОДА ---
 async def main():
+    global BOT_USERNAME_CACHE
+    me = await bot.get_me()
+    BOT_USERNAME_CACHE = me.username or ""
+
     await bot.set_my_commands(
         [
             BotCommand(command="start", description="🏠 Главное меню"),
             BotCommand(command="ai", description="🤖 ИИ, фото-задания и файлы"),
             BotCommand(command="img", description="🎨 Создать фото (2 бесплатно/день)"),
-            BotCommand(command="voice", description="🎙 Смена голоса (2 бесплатно/день)"),
-            BotCommand(command="wallet", description="💳 Кошелёк и вывод от 200 ⭐"),
+            BotCommand(command="voice", description="🎙 Смена голоса (голос/текст/файл)"),
+            BotCommand(command="ref", description="👥 Пригласить друзей и награды"),
+            BotCommand(command="wallet", description="⭐ Кошелёк и вывод от 200 ⭐"),
             BotCommand(command="games", description="🎮 Мини-игры на звёзды"),
-            BotCommand(command="balance", description="👤 Профиль и пополнение"),
+            BotCommand(command="balance", description="👤 Профиль"),
             BotCommand(command="help", description="ℹ️ Помощь"),
         ]
     )
