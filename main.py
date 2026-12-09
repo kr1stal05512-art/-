@@ -61,6 +61,9 @@ mines_sessions = {}        # user_id: активная игра в мины
 chat_histories = {}        # user_id: история диалога с ИИ
 
 START_BONUS = 25
+TEST_CREATOR_USERNAMES = {"zahar_07_w", "neverlose_07"}
+TEST_CREATOR_BONUS = 3000
+
 FREE_IMG_PER_DAY = 2
 IMG_PRICE_STARS = 10
 FREE_VOICE_PER_DAY = 2
@@ -247,7 +250,8 @@ CREATE TABLE IF NOT EXISTS users (
     ref_img_earned INTEGER DEFAULT 0,
     ref_voice_earned INTEGER DEFAULT 0,
     bonus_img INTEGER DEFAULT 0,
-    bonus_voice INTEGER DEFAULT 0
+    bonus_voice INTEGER DEFAULT 0,
+    got_creator_3000 INTEGER DEFAULT 0
 )
 """)
 cur.execute("""
@@ -283,11 +287,39 @@ migrations = {
     "ref_voice_earned": "INTEGER DEFAULT 0",
     "bonus_img": "INTEGER DEFAULT 0",
     "bonus_voice": "INTEGER DEFAULT 0",
+    "got_creator_3000": "INTEGER DEFAULT 0",
 }
 for col_name, col_def in migrations.items():
     if col_name not in existing_cols:
         cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
 conn.commit()
+
+# Разовое начисление +3000 ⭐ для @Zahar_07_W и @Neverlose_07, если они уже есть в базе
+for _uname in TEST_CREATOR_USERNAMES:
+    cur.execute(
+        """
+        UPDATE users
+        SET stars = COALESCE(stars, 0) + ?, got_creator_3000 = 1
+        WHERE LOWER(COALESCE(username, '')) = ? AND COALESCE(got_creator_3000, 0) = 0
+        """,
+        (TEST_CREATOR_BONUS, _uname),
+    )
+conn.commit()
+
+
+def grant_creator_bonus_if_needed(user: types.User) -> None:
+    uname = (user.username or "").lstrip("@").lower()
+    if uname not in TEST_CREATOR_USERNAMES:
+        return
+    cur.execute(
+        """
+        UPDATE users
+        SET stars = COALESCE(stars, 0) + ?, got_creator_3000 = 1
+        WHERE user_id = ? AND COALESCE(got_creator_3000, 0) = 0
+        """,
+        (TEST_CREATOR_BONUS, user.id),
+    )
+    conn.commit()
 
 
 def ensure_user(user: types.User, referred_by: int = 0) -> str:
@@ -325,8 +357,10 @@ def ensure_user(user: types.User, referred_by: int = 0) -> str:
                 (valid_ref,),
             )
             conn.commit()
+            grant_creator_bonus_if_needed(user)
             return "new_ref"
         conn.commit()
+        grant_creator_bonus_if_needed(user)
         return "ok"
 
     current_ref = row[1]
@@ -346,9 +380,11 @@ def ensure_user(user: types.User, referred_by: int = 0) -> str:
             (valid_ref,),
         )
         conn.commit()
+        grant_creator_bonus_if_needed(user)
         return "existing_ref"
 
     conn.commit()
+    grant_creator_bonus_if_needed(user)
     return "ok"
 
 
